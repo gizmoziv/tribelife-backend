@@ -1,10 +1,11 @@
 import { Router, Response } from 'express';
-import { and, desc, eq, gt, lt, lte } from 'drizzle-orm';
+import { and, asc, desc, eq, gt, lt, lte } from 'drizzle-orm';
 import { z } from 'zod';
 import { db } from '../db';
-import { esekProducts } from '../db/schema';
+import { esekProducts, marketplaceItems } from '../db/schema';
 import { requireAuth, requireApprovedAccess, AuthRequest } from '../middleware/auth';
 import { logUserEvent } from '../services/userEvents';
+import { isMissingRelationError } from '../utils/linkClickStats';
 import logger from '../lib/logger';
 
 const log = logger.child({ module: 'esek-feed' });
@@ -52,14 +53,86 @@ function getEsekMaxPrice(): number | null {
   return cap;
 }
 
-// ── GET /esek/feed ───────────────────────────────────────────────────────────
+// ── Esek page fetch (shared by /esek/feed and /feed) ─────────────────────────
 // Keyset-paginated (id DESC → newest-first, since id is monotonic with first-seen)
-// in-stock, non-delisted Esek products, in the jobs-feed response shape
-// { products, hasMore, nextCursor }. The esek_products_feed_idx
+// in-stock, non-delisted Esek products. The esek_products_feed_idx
 // (delisted, available, created_at DESC, id DESC) still serves the WHERE prefix.
 // Additionally narrowed by an optional ESEK_MAX_PRICE cap (see getEsekMaxPrice). The
 // price column is variants[0].price only, so a multi-variant product is judged on its
 // first variant's price rather than on its cheapest variant.
+// The returned objects carry exactly the 8 legacy keys — shipped builds depend on that.
+type EsekFeedProduct = {
+  id: number;
+  shopifyId: number;
+  title: string;
+  price: number;
+  compareAtPrice: number | null;
+  imageUrl: string | null;
+  handle: string;
+  productUrl: string;
+};
+
+async function fetchEsekPage(
+  cursor: { id: number } | null,
+): Promise<{ products: EsekFeedProduct[]; hasMore: boolean; nextCursor: string | null }> {
+  // Keyset cursor filter: rows with a smaller id than the cursor (id DESC order).
+  const cursorFilter = cursor ? lt(esekProducts.id, cursor.id) : undefined;
+
+  // Optional price cap: both predicates are undefined when no cap is active, so the SQL is
+  // unchanged. The zero floor rides along with the cap (excludes zero-priced products).
+  // price is a numeric column (string-typed in JS), so bounds are passed as strings.
+  const maxPrice = getEsekMaxPrice();
+  const maxPriceFilter = maxPrice !== null ? lte(esekProducts.price, String(maxPrice)) : undefined;
+  const minPriceFilter = maxPrice !== null ? gt(esekProducts.price, '0') : undefined;
+
+  const rows = await db
+    .select({
+      id: esekProducts.id,
+      shopifyId: esekProducts.shopifyId,
+      title: esekProducts.title,
+      price: esekProducts.price,
+      compareAtPrice: esekProducts.compareAtPrice,
+      imageUrl: esekProducts.imageUrl,
+      handle: esekProducts.handle,
+    })
+    .from(esekProducts)
+    .where(
+      and(
+        eq(esekProducts.available, true),
+        eq(esekProducts.delisted, false),
+        cursorFilter,
+        maxPriceFilter,
+        minPriceFilter,
+      ),
+    )
+    .orderBy(desc(esekProducts.id))
+    .limit(PAGE_SIZE + 1); // fetch 1 extra to determine hasMore
+
+  const hasMore = rows.length > PAGE_SIZE;
+  const page = hasMore ? rows.slice(0, PAGE_SIZE) : rows;
+
+  const last = page[page.length - 1];
+  const nextCursor = hasMore && last ? encodeCursor(last.id) : null;
+
+  const products = page.map((row) => ({
+    id: row.id,
+    shopifyId: row.shopifyId,
+    title: row.title,
+    // Postgres numeric comes back from node-pg as a string — coerce to number so the
+    // { price: number } contract holds and the client can format / compare it directly.
+    price: Number(row.price),
+    compareAtPrice: row.compareAtPrice == null ? null : Number(row.compareAtPrice),
+    imageUrl: row.imageUrl,
+    handle: row.handle,
+    productUrl: `https://esek.biz/products/${row.handle}`,
+  }));
+
+  return { products, hasMore, nextCursor };
+}
+
+// ── GET /esek/feed ───────────────────────────────────────────────────────────
+// Legacy Esek-only feed in the jobs-feed response shape { products, hasMore, nextCursor }.
+// Kept byte-shape-identical for already-shipped app builds; new builds use GET /feed.
 const feedQuerySchema = z.object({ cursor: z.string().optional() });
 
 router.get('/esek/feed', async (req: AuthRequest, res: Response): Promise<void> => {
@@ -73,62 +146,88 @@ router.get('/esek/feed', async (req: AuthRequest, res: Response): Promise<void> 
 
   const cursor = parse.data.cursor ? decodeCursor(parse.data.cursor) : null;
 
-  // Keyset cursor filter: rows with a smaller id than the cursor (id DESC order).
-  const cursorFilter = cursor ? lt(esekProducts.id, cursor.id) : undefined;
-
-  // Optional price cap: both predicates are undefined when no cap is active, so the SQL is
-  // unchanged. The zero floor rides along with the cap (excludes zero-priced products).
-  // price is a numeric column (string-typed in JS), so bounds are passed as strings.
-  const maxPrice = getEsekMaxPrice();
-  const maxPriceFilter = maxPrice !== null ? lte(esekProducts.price, String(maxPrice)) : undefined;
-  const minPriceFilter = maxPrice !== null ? gt(esekProducts.price, '0') : undefined;
-
   try {
-    const rows = await db
-      .select({
-        id: esekProducts.id,
-        shopifyId: esekProducts.shopifyId,
-        title: esekProducts.title,
-        price: esekProducts.price,
-        compareAtPrice: esekProducts.compareAtPrice,
-        imageUrl: esekProducts.imageUrl,
-        handle: esekProducts.handle,
-      })
-      .from(esekProducts)
-      .where(
-        and(
-          eq(esekProducts.available, true),
-          eq(esekProducts.delisted, false),
-          cursorFilter,
-          maxPriceFilter,
-          minPriceFilter,
-        ),
-      )
-      .orderBy(desc(esekProducts.id))
-      .limit(PAGE_SIZE + 1); // fetch 1 extra to determine hasMore
-
-    const hasMore = rows.length > PAGE_SIZE;
-    const page = hasMore ? rows.slice(0, PAGE_SIZE) : rows;
-
-    const last = page[page.length - 1];
-    const nextCursor = hasMore && last ? encodeCursor(last.id) : null;
-
-    const products = page.map((row) => ({
-      id: row.id,
-      shopifyId: row.shopifyId,
-      title: row.title,
-      // Postgres numeric comes back from node-pg as a string — coerce to number so the
-      // { price: number } contract holds and the client can format / compare it directly.
-      price: Number(row.price),
-      compareAtPrice: row.compareAtPrice == null ? null : Number(row.compareAtPrice),
-      imageUrl: row.imageUrl,
-      handle: row.handle,
-      productUrl: `https://esek.biz/products/${row.handle}`,
-    }));
-
+    const { products, hasMore, nextCursor } = await fetchEsekPage(cursor);
     res.json({ products, hasMore, nextCursor });
   } catch (err) {
     log.error({ err, userId }, 'Failed to fetch esek feed');
+    res.status(500).json({ error: 'Failed to load feed' });
+  }
+});
+
+// ── GET /feed ────────────────────────────────────────────────────────────────
+// Combined Marketplace feed (Phase 43). Page 1 (no cursor) = every TribeLife item
+// (sold_out ASC, pinned DESC, position ASC, id ASC — sold-out wins over pinned),
+// followed by the first Esek page. Cursor pages are Esek-only; hasMore/nextCursor
+// describe the Esek half only. The TribeLife query is failure-isolated so the feed
+// still serves Esek if marketplace_items is missing (migration 0047 not applied).
+const MARKETPLACE_ITEMS_FEED_LIMIT = 100;
+let warnedMissingMarketplaceTable = false;
+
+router.get('/feed', async (req: AuthRequest, res: Response): Promise<void> => {
+  const userId = req.user!.id;
+
+  const parse = feedQuerySchema.safeParse(req.query);
+  if (!parse.success) {
+    res.status(400).json({ error: parse.error.errors[0].message });
+    return;
+  }
+
+  const cursor = parse.data.cursor ? decodeCursor(parse.data.cursor) : null;
+
+  let tribelifeItems: Array<{
+    source: 'tribelife';
+    id: number;
+    title: string;
+    price: number;
+    compareAtPrice: number | null;
+    imageUrl: string;
+    productUrl: string;
+    soldOut: boolean;
+  }> = [];
+
+  // Every TribeLife item rides on page 1 only.
+  if (!cursor) {
+    try {
+      const rows = await db
+        .select()
+        .from(marketplaceItems)
+        .orderBy(asc(marketplaceItems.soldOut), desc(marketplaceItems.pinned), asc(marketplaceItems.position), asc(marketplaceItems.id))
+        .limit(MARKETPLACE_ITEMS_FEED_LIMIT);
+
+      tribelifeItems = rows.map((row) => ({
+        source: 'tribelife' as const,
+        id: row.id,
+        title: row.title,
+        price: Number(row.price),
+        compareAtPrice: row.compareAtPrice == null ? null : Number(row.compareAtPrice),
+        imageUrl: row.imageUrl,
+        productUrl: row.productUrl,
+        soldOut: row.soldOut,
+      }));
+    } catch (err) {
+      if (isMissingRelationError(err, 'marketplace_items')) {
+        if (!warnedMissingMarketplaceTable) {
+          warnedMissingMarketplaceTable = true;
+          log.warn('[marketplace-feed] marketplace_items missing — migration 0047 not applied; serving Esek only');
+        }
+      } else {
+        log.error({ err, userId }, '[marketplace-feed] TribeLife items query failed — serving Esek only');
+      }
+      tribelifeItems = [];
+    }
+  }
+
+  try {
+    const { products, hasMore, nextCursor } = await fetchEsekPage(cursor);
+    const esekItems = products.map((p) => ({ source: 'esek' as const, ...p, soldOut: false }));
+    res.json({ products: [...tribelifeItems, ...esekItems], hasMore, nextCursor });
+  } catch (err) {
+    log.error({ err, userId }, '[marketplace-feed] Esek page failed');
+    if (tribelifeItems.length > 0) {
+      res.json({ products: tribelifeItems, hasMore: false, nextCursor: null });
+      return;
+    }
     res.status(500).json({ error: 'Failed to load feed' });
   }
 });

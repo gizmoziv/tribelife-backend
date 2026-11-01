@@ -898,6 +898,29 @@ export const esekProducts = pgTable('esek_products', {
     .on(t.delisted, t.available, t.createdAt.desc(), t.id.desc()),
 }));
 
+// ── Phase 43: TribeLife Marketplace Items ─────────────────────────────────────
+// Admin-curated TribeLife Etsy products shown ahead of Esek in the Marketplace
+// carousel. Managed via /api/admin/marketplace (ADMIN_API_KEY). position: lower =
+// earlier (new items = MIN - 1, may go negative). At most ONE row may be pinned —
+// enforced by the partial unique index. Feed order: sold_out ASC, pinned DESC,
+// position ASC, id ASC.
+export const marketplaceItems = pgTable('marketplace_items', {
+  id:             serial('id').primaryKey(),
+  title:          text('title').notNull(),
+  price:          numeric('price').notNull(),                           // USD
+  compareAtPrice: numeric('compare_at_price'),                          // nullable — struck through when > price
+  imageUrl:       text('image_url').notNull(),                          // DO Spaces https URL uploaded via TribeTeam
+  productUrl:     text('product_url').notNull(),                        // https etsy.com / *.etsy.com listing URL
+  soldOut:        boolean('sold_out').notNull().default(false),
+  pinned:         boolean('pinned').notNull().default(false),
+  position:       integer('position').notNull(),
+  createdAt:      timestamp('created_at').notNull().defaultNow(),
+  updatedAt:      timestamp('updated_at').notNull().defaultNow(),
+}, (t) => ({
+  onePinnedUq: uniqueIndex('marketplace_items_one_pinned_uq').on(t.pinned).where(sql`${t.pinned} = true`),
+  orderIdx:    index('marketplace_items_order_idx').on(t.soldOut, t.position),
+}));
+
 // ─────────────────────────────────────────────
 // Phase 34: Required Referral Gate + Access Requests
 // ─────────────────────────────────────────────

@@ -14,6 +14,7 @@ import {
   getTimezoneZone,
 } from '../config/timezoneZones';
 import { getIO } from '../lib/socketRegistry';
+import adminMarketplaceRouter from './adminMarketplace';
 
 const log = logger.child({ module: 'admin' });
 const router = Router();
@@ -45,6 +46,9 @@ function requireAdmin(req: Request, res: Response, next: NextFunction): void {
 }
 
 router.use(requireAdmin);
+
+// Phase 43: TribeLife marketplace admin CRUD — inherits the x-admin-key gate above.
+router.use('/marketplace', adminMarketplaceRouter);
 
 // ── Lookup a user (to find the id before banning) ─────────────────────────────
 // GET /api/admin/users/lookup?handle=spammer   OR   ?email=foo@bar.com
