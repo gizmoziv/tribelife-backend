@@ -236,7 +236,7 @@ router.get('/feed', async (req: AuthRequest, res: Response): Promise<void> => {
 // Attribution/analytics: record a marketplace_item_click into user_events when a
 // user taps through to a product. metadata = { marketplace, item_id } where item_id
 // is the Shopify product id. `marketplace` is server-set (not client-supplied) so
-// it can't be spoofed; add sibling endpoints when more marketplaces are onboarded.
+// it can't be spoofed; each marketplace has its own sibling endpoint (see /tribelife/click).
 const clickBodySchema = z.object({ shopifyId: z.number().int().positive() });
 
 router.post('/esek/click', async (req: AuthRequest, res: Response): Promise<void> => {
@@ -252,6 +252,30 @@ router.post('/esek/click', async (req: AuthRequest, res: Response): Promise<void
   await logUserEvent(userId, 'marketplace_item_click', {
     marketplace: 'esek',
     item_id: parse.data.shopifyId,
+  });
+
+  res.json({ ok: true });
+});
+
+// ── POST /tribelife/click ─────────────────────────────────────────────────────
+// Same attribution as /esek/click for TribeLife-curated items. item_id is the
+// marketplace_items.id. `marketplace` is server-set (never read from the body).
+// No existence lookup: best-effort audit, no extra DB read on the tap path.
+const tribelifeClickBodySchema = z.object({ itemId: z.number().int().positive() });
+
+router.post('/tribelife/click', async (req: AuthRequest, res: Response): Promise<void> => {
+  const userId = req.user!.id;
+
+  const parse = tribelifeClickBodySchema.safeParse(req.body);
+  if (!parse.success) {
+    res.status(400).json({ error: parse.error.errors[0].message });
+    return;
+  }
+
+  // logUserEvent is best-effort (never throws) — safe to await without a guard.
+  await logUserEvent(userId, 'marketplace_item_click', {
+    marketplace: 'tribelife',
+    item_id: parse.data.itemId,
   });
 
   res.json({ ok: true });
