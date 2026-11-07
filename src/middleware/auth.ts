@@ -32,6 +32,8 @@ export interface AuthUser {
   // Phase 34: null | 'pending' | 'approved' | 'rejected'. null and 'approved'
   // are treated identically by requireApprovedAccess (D-03 — ungated).
   accessStatus: AccessStatus | null;
+  // Phase 44 (D-10): set only by POST /api/intro + backfill.
+  hasPostedInChat: boolean;
 }
 
 export const HANDLE_COOLDOWN_DAYS = 30;
@@ -90,6 +92,7 @@ export async function loadAuthUser(userId: number): Promise<AuthUser | null> {
       candleLabel: userProfiles.candleLabel,
       candleSource: userProfiles.candleSource,
       accessStatus: userProfiles.accessStatus,
+      hasPostedInChat: userProfiles.hasPostedInChat,
     })
     .from(users)
     .leftJoin(userProfiles, eq(users.id, userProfiles.userId))

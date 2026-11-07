@@ -220,6 +220,7 @@ router.post('/google', async (req: Request, res: Response): Promise<void> => {
         referralSource,
         referrerHandle,
         accessStatus: profile?.accessStatus ?? null,
+        hasPostedInChat: profile?.hasPostedInChat ?? false,
       },
       needsOnboarding: needsOnboarding({
         handle: profile?.handle ?? null,
@@ -412,6 +413,7 @@ router.post('/apple', async (req: Request, res: Response): Promise<void> => {
         referralSource,
         referrerHandle,
         accessStatus: profile?.accessStatus ?? null,
+        hasPostedInChat: profile?.hasPostedInChat ?? false,
       },
       needsOnboarding: needsOnboarding({
         handle: profile?.handle ?? null,
@@ -827,6 +829,7 @@ router.get(
         referralSource,
         referrerHandle,
         accessStatus: req.user!.accessStatus,
+        hasPostedInChat: req.user!.hasPostedInChat ?? false,
       },
       needsOnboarding: needsOnboarding(req.user!),
       capabilities,
