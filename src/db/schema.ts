@@ -103,6 +103,8 @@ export const userProfiles = pgTable('user_profiles', {
   // marketing opt-out flag. Default true = opt-out model, knowingly accepted by
   // the operator for v1 (contract section 6).
   acceptsEmailMarketing: boolean('accepts_email_marketing').notNull().default(true),
+  // Phase 44 (D-10/D-11): set true ONLY by POST /api/intro and the human-run backfill. Never reverts.
+  hasPostedInChat: boolean('has_posted_in_chat').notNull().default(false),
   createdAt: timestamp('created_at').defaultNow(),
   updatedAt: timestamp('updated_at').defaultNow(),
 }, (t) => ({
@@ -271,6 +273,19 @@ export const messages = pgTable('messages', {
   convIdx: index('messages_conv_idx').on(t.conversationId),
   senderIdx: index('messages_sender_idx').on(t.senderId),
   createdAtIdx: index('messages_created_at_idx').on(t.createdAt),
+}));
+
+// ── Phase 44: Chats intro log (D-16/D-18) ────────────────────────────────
+// One row per user's intro message. UNIQUE user_id is the DB backstop to the
+// has_posted_in_chat claim in POST /api/intro.
+export const userIntros = pgTable('user_intros', {
+  id: serial('id').primaryKey(),
+  userId: integer('user_id').references(() => users.id, { onDelete: 'cascade' }).notNull().unique(),
+  messageId: integer('message_id').references(() => messages.id, { onDelete: 'cascade' }).notNull(),
+  roomId: varchar('room_id', { length: 100 }).notNull(),   // timezone:<slug> at post time
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+}, (t) => ({
+  createdIdx: index('user_intros_created_idx').on(t.createdAt),
 }));
 
 // ─────────────────────────────────────────────

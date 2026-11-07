@@ -38,6 +38,7 @@ import pinsRouter from './routes/pins';
 import jobsRouter from './routes/jobs';
 import marketplaceRouter from './routes/marketplace';
 import linkPreviewRouter from './routes/linkPreview';
+import introRouter from './routes/intro';
 import orgsRouter from './routes/orgs';
 import orgsPublicRouter from './routes/orgsPublic';
 import versionRouter from './routes/version';
@@ -218,6 +219,7 @@ app.use('/api/pins', pinsRouter);
 app.use('/api/jobs', jobsRouter);
 app.use('/api/marketplace', marketplaceRouter);
 app.use('/api/link-preview', linkPreviewRouter);
+app.use('/api/intro', introRouter);
 
 // ── Resolve public directory for static files ────────────────────────────
 const fs = require('fs');
