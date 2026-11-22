@@ -468,6 +468,72 @@ async function main(): Promise<void> {
   check('j6 overlapping tick is skipped, later ticks run again', tick2 === 'skipped' && tick1Res !== 'skipped' && tick3 !== 'skipped', { tick2, tick3: typeof tick3 });
   reminders.__setCandleDepsForTest(null);
 
+  // ═════════════════════════════════════════════════════════════════════
+  // Task 3: preferences helpers + route wiring
+  // ═════════════════════════════════════════════════════════════════════
+  const prefs = await import('../src/services/candle/prefs');
+  const inp = (over: Record<string, unknown> = {}): any => ({ candleGeonameid: null, candleLat: null, candleLon: null, candleLabel: null, timezone: null, ...over });
+
+  // p1 isCandleLocationSet (same resolver as the cron)
+  check('p1a geonameid -> set', prefs.isCandleLocationSet(inp({ candleGeonameid: 5128581 })) === true);
+  check('p1b lat+lon -> set', prefs.isCandleLocationSet(inp({ candleLat: 32.08, candleLon: 34.78 })) === true);
+  check('p1c lat only -> not set', prefs.isCandleLocationSet(inp({ candleLat: 32.08, timezone: 'America/New_York' })) === false);
+  check('p1d timezone only -> not set', prefs.isCandleLocationSet(inp({ timezone: 'America/New_York' })) === false && prefs.isCandleLocationSet(inp()) === false);
+  check('p1e unusable coordinates + no timezone -> not set', prefs.isCandleLocationSet(inp({ candleLat: 91, candleLon: 0 })) === false);
+
+  // p2 effectiveCandleReminder
+  check('p2 effective matrix', prefs.effectiveCandleReminder(true, null) === true && prefs.effectiveCandleReminder(true, false) === false && prefs.effectiveCandleReminder(true, true) === true && prefs.effectiveCandleReminder(false, null) === false && prefs.effectiveCandleReminder(false, true) === false && prefs.effectiveCandleReminder(true, undefined) === true);
+
+  // p3 withCandleFields
+  const baseRow = { id: 1, userId: 7, dmsPush: true, candleReminderEnabled: null as boolean | null, candleReminderLeadMinutes: 60 };
+  const p3a = prefs.withCandleFields(baseRow, inp({ candleGeonameid: 5128581 }));
+  check('p3a null + location -> effective ON, lead 60, row preserved', p3a.candleLocationSet === true && p3a.candleReminder === true && p3a.candleReminderLeadMinutes === 60 && p3a.id === 1 && p3a.dmsPush === true && p3a.candleReminderEnabled === null, p3a);
+  const p3b = prefs.withCandleFields({ ...baseRow, candleReminderEnabled: false }, inp({ candleGeonameid: 5128581 }));
+  check('p3b stored false -> OFF', p3b.candleReminder === false && p3b.candleLocationSet === true, p3b);
+  const p3c = prefs.withCandleFields({ ...baseRow, candleReminderLeadMinutes: 45 }, inp({ candleGeonameid: 5128581 }));
+  check('p3c lead 45 in the row -> 60', p3c.candleReminderLeadMinutes === 60, p3c);
+  const p3d = prefs.withCandleFields({ ...baseRow, candleReminderEnabled: true }, inp({ timezone: 'America/New_York' }));
+  check('p3d no location -> locationSet false and effective OFF even when stored true', p3d.candleLocationSet === false && p3d.candleReminder === false, p3d);
+  const p3e = prefs.withCandleFields({ ...baseRow, candleReminderLeadMinutes: 120 }, inp({ candleGeonameid: 1 }));
+  check('p3e lead 120 passes through', p3e.candleReminderLeadMinutes === 120);
+
+  // p4 parseCandlePrefsUpdate
+  const pp = prefs.parseCandlePrefsUpdate;
+  const p4a = pp({}, false);
+  check('p4a empty body -> ok, no updates', p4a.ok === true && Object.keys((p4a as any).updates).length === 0, p4a);
+  const p4b = pp({ candleReminder: true }, false);
+  check('p4b ON without location -> 422', p4b.ok === false && (p4b as any).status === 422 && (p4b as any).error === 'Set your candle-lighting location first', p4b);
+  const p4c = pp({ candleReminder: true }, true);
+  check('p4c ON with location -> candleReminderEnabled true', p4c.ok === true && (p4c as any).updates.candleReminderEnabled === true, p4c);
+  const p4d = pp({ candleReminder: false }, false);
+  check('p4d OFF without location is allowed', p4d.ok === true && (p4d as any).updates.candleReminderEnabled === false, p4d);
+  const p4e = pp({ candleReminder: 'yes' }, true);
+  check('p4e non-boolean candleReminder ignored, not coerced', p4e.ok === true && Object.keys((p4e as any).updates).length === 0, p4e);
+  const p4f = pp({ candleReminderLeadMinutes: 120 }, false);
+  check('p4f lead 120 accepted', p4f.ok === true && (p4f as any).updates.candleReminderLeadMinutes === 120, p4f);
+  for (const bad of [45, '60', null, 0, 61, true, [60]]) {
+    const r = pp({ candleReminderLeadMinutes: bad }, true);
+    check(`p4g lead ${JSON.stringify(bad)} -> 400`, r.ok === false && (r as any).status === 400 && (r as any).error === 'candleReminderLeadMinutes must be 30, 60 or 120', r);
+  }
+  const p4h = pp(null, true);
+  const p4i = pp('x', true);
+  check('p4h non-object body tolerated', p4h.ok === true && p4i.ok === true);
+  const p4j = pp({ candleReminder: true, candleReminderLeadMinutes: 45 }, false);
+  check('p4j 422 is reported before the lead is looked at (nothing written either way)', p4j.ok === false && (p4j as any).status === 422, p4j);
+
+  // p5 route wiring (source text)
+  const routeSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'routes', 'notifications.ts'), 'utf8');
+  const wrapCount = (routeSrc.match(/withCandleFields\(withShabbatFields\(prefs\), req\.user!\)/g) ?? []).length;
+  check('p5a GET + both PUT returns wrap with withCandleFields', wrapCount === 3, wrapCount);
+  const putStart = routeSrc.indexOf("router.put('/preferences'");
+  const putEnd = routeSrc.indexOf('export default router', putStart);
+  const putSrc = routeSrc.slice(putStart, putEnd);
+  const parseAt = putSrc.indexOf('parseCandlePrefsUpdate(');
+  const firstAwait = putSrc.indexOf('await db');
+  check('p5b parseCandlePrefsUpdate( runs before the first await db in PUT', parseAt !== -1 && firstAwait !== -1 && parseAt < firstAwait, { parseAt, firstAwait });
+  check('p5c PUT keyed by req.user id only (no user id read from the body)', /const userId = req\.user!\.id;/.test(putSrc) && !/req\.body[^;]*userId/.test(putSrc));
+  check('p5d no bare withShabbatFields(prefs) response left', !/res\.json\(withShabbatFields\(prefs\)\)/.test(routeSrc));
+
   // ── Isolation proof ───────────────────────────────────────────────────
   check('z no stray fetch, no socket opened (no DB / Redis / network)', strayFetch === 0 && socketAttempts === 0, { strayFetch, socketAttempts });
   console.log(failedIds.length === 0 ? `CANDLE_REMINDER_OK ${passCount}/${total}` : `CANDLE_REMINDER_FAIL ${passCount}/${total}`);

@@ -20,6 +20,7 @@ import { getBellSummary } from '../services/notificationSummary';
 import logger from '../lib/logger';
 import { resolveShabbatLocation } from '../services/shabbat/location';
 import { resolveUserWindow } from '../services/shabbat/gate';
+import { isCandleLocationSet, parseCandlePrefsUpdate, withCandleFields } from '../services/candle/prefs';
 
 const router = Router();
 router.use(requireAuth);
@@ -486,7 +487,7 @@ router.get('/preferences', async (req: AuthRequest, res: Response): Promise<void
       .returning();
   }
 
-  res.json(withShabbatFields(prefs));
+  res.json(withCandleFields(withShabbatFields(prefs), req.user!));
 });
 
 // ── Shabbat & Yom Tov Mode status (Phase 45 SHAB-01/08/09) ─────────────────
@@ -550,6 +551,9 @@ router.put('/preferences', async (req: AuthRequest, res: Response): Promise<void
   // (column default stays true; absence here leaves the existing value untouched).
   // shabbatMode / shabbatAnnouncementSeen added per Phase 45 (SHAB-01, D-11); both are
   // type-checked (a non-boolean is ignored, never coerced). Always the caller's own row.
+  // candleReminder / candleReminderLeadMinutes added per Phase 47 (D-01, D-02, D-05): parsed by
+  // parseCandlePrefsUpdate BEFORE any write (422 when turning on without a candle location,
+  // 400 for a lead other than 30/60/120).
   const { beaconMatchesPush, dmsPush, groupsPush, readReceipts, shabbatMode, shabbatAnnouncementSeen } = req.body as {
     beaconMatchesPush?: boolean;
     dmsPush?: boolean;
@@ -559,7 +563,13 @@ router.put('/preferences', async (req: AuthRequest, res: Response): Promise<void
     shabbatAnnouncementSeen?: unknown;
   };
 
-  const updates: Partial<typeof notificationPreferences.$inferInsert> = {};
+  const candleParse = parseCandlePrefsUpdate(req.body, isCandleLocationSet(req.user!));
+  if (!candleParse.ok) {
+    res.status(candleParse.status).json({ error: candleParse.error });
+    return;
+  }
+
+  const updates: Partial<typeof notificationPreferences.$inferInsert> = { ...candleParse.updates };
   if (beaconMatchesPush !== undefined) updates.beaconMatchesPush = beaconMatchesPush;
   if (dmsPush !== undefined) updates.dmsPush = dmsPush;
   if (groupsPush !== undefined) updates.groupsPush = groupsPush;
@@ -578,7 +588,7 @@ router.put('/preferences', async (req: AuthRequest, res: Response): Promise<void
       .insert(notificationPreferences)
       .values({ userId, ...updates })
       .returning();
-    res.json(withShabbatFields(prefs));
+    res.json(withCandleFields(withShabbatFields(prefs), req.user!));
     return;
   }
 
@@ -588,7 +598,7 @@ router.put('/preferences', async (req: AuthRequest, res: Response): Promise<void
     .where(eq(notificationPreferences.userId, userId))
     .returning();
 
-  res.json(withShabbatFields(prefs));
+  res.json(withCandleFields(withShabbatFields(prefs), req.user!));
 });
 
 export default router;
