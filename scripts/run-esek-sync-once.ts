@@ -18,8 +18,8 @@ import 'dotenv/config';
 import { runEsekSync } from '../src/jobs/esekSync';
 
 async function main() {
-  const { fetched, upserted, delisted } = await runEsekSync();
-  console.log(`\nDone. Fetched ${fetched} products; upserted ${upserted} rows; delisted ${delisted}.`);
+  const { fetched, blocked, upserted, delisted } = await runEsekSync();
+  console.log(`\nDone. Fetched ${fetched} products; blocked ${blocked}; upserted ${upserted} rows; delisted ${delisted}.`);
   process.exit(0);
 }
 
