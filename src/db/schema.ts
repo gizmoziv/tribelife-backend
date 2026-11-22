@@ -375,12 +375,32 @@ export const notificationPreferences = pgTable('notification_preferences', {
   dmsPush: boolean('dms_push').notNull().default(true),
   groupsPush: boolean('groups_push').notNull().default(true),
   readReceipts: boolean('read_receipts').notNull().default(true),    // PRIV-01: per-user read-receipt toggle, default ON
+  shabbatModeEnabled: boolean('shabbat_mode_enabled').notNull().default(false),  // Phase 45 SHAB-01: hold pushes during Shabbat/Yom Tov, default OFF
+  shabbatAnnouncementSeenAt: timestamp('shabbat_announcement_seen_at'),          // Phase 45 D-11: one-time announcement card dismissed/acted on
   createdAt: timestamp('created_at').defaultNow(),
   updatedAt: timestamp('updated_at').defaultNow(),
 });
 
 export const notificationPreferencesRelations = relations(notificationPreferences, ({ one }) => ({
   user: one(users, { fields: [notificationPreferences.userId], references: [users.id] }),
+}));
+
+// ─────────────────────────────────────────────
+// SHABBAT HOLDS (Phase 45) — per-user ledger of pushes held during a Shabbat/Yom Tov window.
+// One row per user per window; counts bucketed by push type; claimed + deleted by the summary job.
+// ─────────────────────────────────────────────
+export const shabbatHolds = pgTable('shabbat_holds', {
+  userId: integer('user_id').references(() => users.id, { onDelete: 'cascade' }).primaryKey(),
+  windowEndAt: timestamp('window_end_at').notNull(),
+  counts: jsonb('counts').$type<Record<string, number>>().notNull().default({}),
+  createdAt: timestamp('created_at').defaultNow(),
+  updatedAt: timestamp('updated_at').defaultNow(),
+}, (t) => ({
+  windowEndIdx: index('shabbat_holds_window_end_idx').on(t.windowEndAt),
+}));
+
+export const shabbatHoldsRelations = relations(shabbatHolds, ({ one }) => ({
+  user: one(users, { fields: [shabbatHolds.userId], references: [users.id] }),
 }));
 
 // ─────────────────────────────────────────────
