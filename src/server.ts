@@ -51,6 +51,7 @@ import { startJobsScraperCron } from './jobs/jobsScraper';
 import { startAtsFeedsCron } from './jobs/atsFeeds';
 import { startEsekSyncCron } from './jobs/esekSync';
 import { startAliasReaperCron } from './jobs/aliasReaper';
+import { startShabbatSummaryCron } from './jobs/shabbatSummary';
 import { createSocketServer } from './socket';
 import { pool } from './db';
 import { registerShutdownSignals } from './lib/shutdown';
@@ -291,12 +292,13 @@ async function bootstrap(): Promise<void> {
     const atsFeedsTask = startAtsFeedsCron(); // Phase 24 — null unless ATS_FEEDS_ENABLED=true (legal Greenhouse/Lever org feeds)
     const esekSyncTask = startEsekSyncCron(); // Phase 32 — null unless ESEK_SYNC_ENABLED=true
     const aliasReaperTask = startAliasReaperCron(); // daily reap of unused group-slug aliases (30-day TTL)
+    const shabbatSummaryTask = startShabbatSummaryCron(); // Phase 45 — every 5 min: one "While you were away" push per user, 10 min after their Havdalah
 
     // HARDEN-02: register SIGTERM/SIGINT graceful shutdown.
     // MUST be inside the listen() callback — at this moment all resources
     // (io, crons, HTTP accepting) are live. Registering earlier would mean
     // httpServer.close() in the handler runs on a server not yet bound.
-    const cronTasks = [newsIngesterTask, beaconMatcherTask, newsPushRetentionTask, aliasReaperTask];
+    const cronTasks = [newsIngesterTask, beaconMatcherTask, newsPushRetentionTask, aliasReaperTask, shabbatSummaryTask];
     if (jobsScraperTask) cronTasks.push(jobsScraperTask); // only when the scraper cron is enabled
     if (atsFeedsTask) cronTasks.push(atsFeedsTask); // only when ATS feeds cron is enabled
     if (esekSyncTask) cronTasks.push(esekSyncTask); // only when Esek sync cron is enabled
