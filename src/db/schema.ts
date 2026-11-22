@@ -15,6 +15,9 @@ import {
   check,
   pgEnum,
   doublePrecision,
+  smallint,
+  date,
+  primaryKey,
 } from 'drizzle-orm/pg-core';
 import { relations, sql } from 'drizzle-orm';
 
@@ -377,9 +380,16 @@ export const notificationPreferences = pgTable('notification_preferences', {
   readReceipts: boolean('read_receipts').notNull().default(true),    // PRIV-01: per-user read-receipt toggle, default ON
   shabbatModeEnabled: boolean('shabbat_mode_enabled').notNull().default(false),  // Phase 45 SHAB-01: hold pushes during Shabbat/Yom Tov, default OFF
   shabbatAnnouncementSeenAt: timestamp('shabbat_announcement_seen_at'),          // Phase 45 D-11: one-time announcement card dismissed/acted on
+  candleReminderEnabled: boolean('candle_reminder_enabled'),                     // Phase 47 D-02: NULL = follow default (on iff a candle location is set); explicit true/false wins
+  candleReminderLeadMinutes: smallint('candle_reminder_lead_minutes').notNull().default(60),  // Phase 47 D-05: 30 | 60 | 120
   createdAt: timestamp('created_at').defaultNow(),
   updatedAt: timestamp('updated_at').defaultNow(),
-});
+}, (t) => ({
+  candleLeadCheck: check(
+    'notification_preferences_candle_lead_check',
+    sql`${t.candleReminderLeadMinutes} IN (30, 60, 120)`,
+  ),
+}));
 
 export const notificationPreferencesRelations = relations(notificationPreferences, ({ one }) => ({
   user: one(users, { fields: [notificationPreferences.userId], references: [users.id] }),
@@ -401,6 +411,25 @@ export const shabbatHolds = pgTable('shabbat_holds', {
 
 export const shabbatHoldsRelations = relations(shabbatHolds, ({ one }) => ({
   user: one(users, { fields: [shabbatHolds.userId], references: [users.id] }),
+}));
+
+// ── CANDLE REMINDER LOG (Phase 47) ──────────────────────────────────────
+// Exactly-once ledger (CANDLE-06): the sender claims (user_id, candle_date, test_key) with
+// INSERT ... ON CONFLICT DO NOTHING before pushing. Real lightings always use test_key = '';
+// only the D-13 test switch writes 'test:HH:MM' so a faked lighting never consumes a real claim.
+export const candleReminderLog = pgTable('candle_reminder_log', {
+  userId: integer('user_id').references(() => users.id, { onDelete: 'cascade' }).notNull(),
+  candleDate: date('candle_date', { mode: 'string' }).notNull(),   // location-local YYYY-MM-DD
+  candleAt: timestamp('candle_at').notNull(),                      // UTC instant (tz-naive column)
+  leadMinutes: smallint('lead_minutes').notNull(),
+  sentAt: timestamp('sent_at').notNull().defaultNow(),
+  testKey: varchar('test_key', { length: 16 }).notNull().default(''),
+}, (t) => ({
+  pk: primaryKey({ columns: [t.userId, t.candleDate, t.testKey] }),
+}));
+
+export const candleReminderLogRelations = relations(candleReminderLog, ({ one }) => ({
+  user: one(users, { fields: [candleReminderLog.userId], references: [users.id] }),
 }));
 
 // ─────────────────────────────────────────────
