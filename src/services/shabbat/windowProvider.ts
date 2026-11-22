@@ -20,7 +20,7 @@ import logger from '../../lib/logger';
 
 const log = logger.child({ module: 'shabbat' });
 
-const CACHE_NS = 'shabbat:windows:v1:';
+const CACHE_NS = 'shabbat:windows:v2:';
 const LOOKBACK_DAYS = 4;
 const RANGE_DAYS = 21;
 const FETCH_TIMEOUT_MS = 10_000;
@@ -82,8 +82,24 @@ async function fetchWindows(loc: ShabbatLocation, start: Date, end: Date): Promi
   try {
     const res = await fetchImpl(hebcalRangeUrl(loc, start, end), { signal: controller.signal });
     if (!res.ok) throw new Error(`hebcal status ${res.status}`);
-    const json = (await res.json()) as { items?: HebcalRangeItem[] };
-    return buildShabbatWindows(json?.items ?? []);
+    const json = (await res.json()) as {
+      items?: HebcalRangeItem[];
+      location?: { city?: unknown; geo?: unknown; tzid?: unknown };
+    };
+    const windows = buildShabbatWindows(json?.items ?? []);
+
+    // place: only a trimmed 1..80 char city from a geo 'geoname' response (lat/lon responses
+    // echo coordinates as the "city"). tzid: any geo type, strictly validated.
+    const loc2 = json?.location;
+    const city = typeof loc2?.city === 'string' ? loc2.city.trim() : '';
+    const place = loc2?.geo === 'geoname' && city.length >= 1 && city.length <= 80 ? city : undefined;
+    const tzid =
+      typeof loc2?.tzid === 'string' && /^[A-Za-z0-9_+\-/]{1,64}$/.test(loc2.tzid) ? loc2.tzid : undefined;
+    for (const w of windows) {
+      if (place !== undefined) w.place = place;
+      if (tzid !== undefined) w.tzid = tzid;
+    }
+    return windows;
   } finally {
     clearTimeout(timer);
   }
