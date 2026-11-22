@@ -198,6 +198,103 @@ export function buildReminderCopy(input: {
   return { title, body };
 }
 
+// ── D-13 test switch ─────────────────────────────────────────────────────
+//
+// For a listed user (otherwise eligible: location saved, reminder ON) each process fakes ONE
+// Shabbat candle lighting at the first 5-minute boundary at least lead + 3 minutes after it
+// first evaluates the user, so the reminder arrives 3-8 minutes later on any day. The fake
+// lighting never joins the real window list (it cannot suppress a real reminder) and its claim
+// uses test_key 'test:HH:MM', so it can never consume a real lighting's claim.
+
+export const CANDLE_TEST_SLOT_MS = 5 * 60_000;
+
+const testLightings = new Map<number, number>();
+
+/** Memoised per process per user: the first call fixes the fake lighting instant. */
+export function testLightingMs(userId: number, lead: CandleLead, nowMs: number): number {
+  const existing = testLightings.get(userId);
+  if (existing !== undefined) return existing;
+  const at = Math.ceil((nowMs + (lead + 3) * 60_000) / CANDLE_TEST_SLOT_MS) * CANDLE_TEST_SLOT_MS;
+  testLightings.set(userId, at);
+  return at;
+}
+
+/** Test hook: forget every memoised fake lighting (a "restart" or a second pod). */
+export function __resetCandleTestStateForTest(): void {
+  testLightings.clear();
+}
+
+/** 'YYYY-MM-DDTHH:MM:00+hh:mm' wall time of `ms` in `tzid`; null for an invalid zone. */
+export function localIsoMinute(ms: number, tzid: string): string | null {
+  try {
+    const parts = new Intl.DateTimeFormat('en-US', {
+      timeZone: tzid,
+      hourCycle: 'h23',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      timeZoneName: 'longOffset',
+    }).formatToParts(new Date(ms));
+    const get = (type: string): string => parts.find((p) => p.type === type)?.value ?? '';
+    const m = /^GMT(?:([+\-\u2212])(\d{1,2})(?::?(\d{2}))?)?$/.exec(get('timeZoneName'));
+    if (!m) return null;
+    const offset = m[1] ? `${m[1] === '+' ? '+' : '-'}${m[2].padStart(2, '0')}:${m[3] ?? '00'}` : '+00:00';
+    const hh = get('hour') === '24' ? '00' : get('hour');
+    const date = `${get('year')}-${get('month')}-${get('day')}`;
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !/^\d{2}$/.test(hh) || !/^\d{2}$/.test(get('minute'))) return null;
+    return `${date}T${hh}:${get('minute')}:00${offset}`;
+  } catch {
+    return null;
+  }
+}
+
+function buildTestReminder(
+  row: CandleCandidate,
+  g: LocationGroup,
+  lead: CandleLead,
+  now: Date,
+): PendingReminder | null {
+  const real = g.windows ?? [];
+  const tzid = real.find((w) => w.tzid)?.tzid ?? ('tzid' in g.loc.query ? g.loc.query.tzid : null) ?? row.timezone;
+  if (!tzid) {
+    log.warn({ userId: row.userId, event: 'candle_reminder_test_no_tz' }, 'test lighting skipped: no timezone');
+    return null;
+  }
+  const at = testLightingMs(row.userId, lead, now.getTime());
+  const fakeIso = localIsoMinute(at, tzid);
+  if (!fakeIso) {
+    log.warn({ userId: row.userId, event: 'candle_reminder_test_bad_tz' }, 'test lighting skipped: unusable timezone');
+    return null;
+  }
+  const fake: ShabbatWindow = {
+    start: fakeIso,
+    end: fakeIso,
+    kind: 'shabbat',
+    place: real.find((w) => w.place)?.place,
+    tzid,
+  };
+  if (dueReminders([fake], lead, now.getTime()).length === 0) return null;
+  // No test pushes while a real Shabbat / Yom Tov is in progress at the send time.
+  if (activeWindow(real, new Date(at - lead * 60_000)) !== null) return null;
+  const copy = buildReminderCopy({ lead, window: fake, place: placeName(row.candleLabel, fake.place) });
+  return {
+    claim: {
+      userId: row.userId,
+      candleDate: fakeIso.slice(0, 10),
+      testKey: `test:${fakeIso.slice(11, 16)}`,
+      candleAt: new Date(at),
+      leadMinutes: lead,
+    },
+    token: row.expoPushToken,
+    title: copy.title,
+    body: copy.body,
+    candleAtIso: fakeIso,
+    isTest: true,
+  };
+}
+
 // ── Run ──────────────────────────────────────────────────────────────────
 
 export interface CandleRunResult {
@@ -208,6 +305,8 @@ export interface CandleRunResult {
   claimed: number;
   sent: number;
   failed: number;
+  /** Of `sent`, how many were D-13 test reminders. */
+  test: number;
 }
 
 interface PendingReminder {
@@ -216,6 +315,7 @@ interface PendingReminder {
   title: string;
   body: string;
   candleAtIso: string;
+  isTest: boolean;
 }
 
 interface LocationGroup {
@@ -228,7 +328,10 @@ interface LocationGroup {
  * One tick. Never throws: any failure is logged and reported through the counts.
  * Order matters: windows -> due -> CLAIM -> send only what this instance claimed.
  */
-export async function runCandleReminders(now: Date = new Date()): Promise<CandleRunResult> {
+export async function runCandleReminders(
+  now: Date = new Date(),
+  opts: { onlyUserIds?: number[]; testUserIds?: number[] } = {},
+): Promise<CandleRunResult> {
   const result: CandleRunResult = {
     candidates: 0,
     locations: 0,
@@ -237,10 +340,12 @@ export async function runCandleReminders(now: Date = new Date()): Promise<Candle
     claimed: 0,
     sent: 0,
     failed: 0,
+    test: 0,
   };
+  const testIds = new Set(opts.testUserIds ?? []);
 
   try {
-    const candidates = await deps.loadCandidates();
+    const candidates = await deps.loadCandidates(opts.onlyUserIds);
     result.candidates = candidates.length;
 
     // Group by resolved location so the provider is asked once per place.
@@ -275,10 +380,9 @@ export async function runCandleReminders(now: Date = new Date()): Promise<Candle
     const pending: PendingReminder[] = [];
     const seen = new Set<string>();
     for (const g of list) {
-      if (!g.windows || g.windows.length === 0) continue;
       for (const row of g.rows) {
         const lead = normalizeCandleLead(row.leadMinutes);
-        for (const w of dueReminders(g.windows, lead, now.getTime())) {
+        for (const w of dueReminders(g.windows ?? [], lead, now.getTime())) {
           const candleDate = w.start.slice(0, 10);
           const key = `${row.userId}|${candleDate}|`;
           if (seen.has(key)) continue;
@@ -290,7 +394,14 @@ export async function runCandleReminders(now: Date = new Date()): Promise<Candle
             title: copy.title,
             body: copy.body,
             candleAtIso: w.start,
+            isTest: false,
           });
+        }
+
+        // ── D-13 test switch: one faked Shabbat lighting for listed users ──
+        if (testIds.has(row.userId)) {
+          const t = buildTestReminder(row, g, lead, now);
+          if (t) pending.push(t);
         }
       }
     }
@@ -317,6 +428,7 @@ export async function runCandleReminders(now: Date = new Date()): Promise<Candle
       settled.forEach((s, idx) => {
         if (s.status === 'fulfilled') {
           result.sent++;
+          if (toSend[i + idx].isTest) result.test++;
           return;
         }
         result.failed++;

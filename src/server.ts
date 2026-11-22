@@ -52,6 +52,7 @@ import { startAtsFeedsCron } from './jobs/atsFeeds';
 import { startEsekSyncCron } from './jobs/esekSync';
 import { startAliasReaperCron } from './jobs/aliasReaper';
 import { startShabbatSummaryCron } from './jobs/shabbatSummary';
+import { startCandleReminderCron } from './jobs/candleReminder';
 import { createSocketServer } from './socket';
 import { pool } from './db';
 import { registerShutdownSignals } from './lib/shutdown';
@@ -293,6 +294,7 @@ async function bootstrap(): Promise<void> {
     const esekSyncTask = startEsekSyncCron(); // Phase 32 — null unless ESEK_SYNC_ENABLED=true
     const aliasReaperTask = startAliasReaperCron(); // daily reap of unused group-slug aliases (30-day TTL)
     const shabbatSummaryTask = startShabbatSummaryCron(); // Phase 45 — every 5 min: one "While you were away" push per user, 10 min after their Havdalah
+    const candleReminderTask = startCandleReminderCron(); // Phase 47 — null unless CANDLE_REMINDERS_ENABLED=true or CANDLE_REMINDER_TEST_USER_IDS is set
 
     // HARDEN-02: register SIGTERM/SIGINT graceful shutdown.
     // MUST be inside the listen() callback — at this moment all resources
@@ -302,6 +304,7 @@ async function bootstrap(): Promise<void> {
     if (jobsScraperTask) cronTasks.push(jobsScraperTask); // only when the scraper cron is enabled
     if (atsFeedsTask) cronTasks.push(atsFeedsTask); // only when ATS feeds cron is enabled
     if (esekSyncTask) cronTasks.push(esekSyncTask); // only when Esek sync cron is enabled
+    if (candleReminderTask) cronTasks.push(candleReminderTask); // only when the candle reminder cron is enabled (flag or D-13 test ids)
     registerShutdownSignals({
       httpServer,
       io,
