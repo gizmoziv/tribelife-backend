@@ -44,6 +44,7 @@ import {
   sendPushNotifications,
   getUnreadBadgeCounts,
 } from '../pushNotifications';
+import { filterShabbatHeld, holdPushes } from '../shabbat/gate';
 
 // ── Module-level log (not used inside dispatchBreakingPushes — parent child log preferred) ──
 // Kept so callers that want a detached log (future manual admin trigger) have one.
@@ -58,6 +59,7 @@ export type DispatchStats = {
   skippedCooldown: number; // dropped by 45-min cooldown gate — no history row
   skippedQuota: number;    // dropped by rolling-24h quota gate — no history row
   skippedStale: number;    // dropped because headline is NULL (D-11 fallback guard)
+  shabbatHeld: number;     // (user, article) pairs held by Shabbat/Yom Tov Mode (Phase 45) — ledgered, not pushed
   expoErrors: number;      // batches that threw on sendPushNotifications()
 };
 
@@ -106,6 +108,7 @@ export async function dispatchBreakingPushes(
     skippedCooldown: 0,
     skippedQuota: 0,
     skippedStale: 0,
+    shabbatHeld: 0,
     expoErrors: 0,
   };
 
@@ -149,7 +152,7 @@ export async function dispatchBreakingPushes(
   // D-02: newsPushEnabled=true, valid Expo token, non-NULL timezone.
   // The LIKE filter mirrors the internal prefix check inside
   // sendPushNotifications() so we don't even build envelopes for junk tokens.
-  const eligibleUsers = await db
+  let eligibleUsers = await db
     .select({
       userId: userProfiles.userId,
       expoPushToken: userProfiles.expoPushToken,
@@ -166,6 +169,34 @@ export async function dispatchBreakingPushes(
     );
 
   stats.eligible = eligibleUsers.length * articles.length;
+
+  // ── Phase 45 Shabbat/Yom Tov gate (fail-open) ──────────────────────
+  // Opted-in users inside their window get NO breaking push. They are removed before any
+  // quota/cooldown/history work (so a held article does not burn their quota) and each
+  // (user, article) pair that would have been sent is ledgered as 'news_breaking' for the
+  // post-Havdalah summary. Quiet-hours users are not counted (they would not have been pushed).
+  try {
+    const heldMap = await filterShabbatHeld(eligibleUsers.map((u) => u.userId));
+    if (heldMap.size > 0) {
+      const heldEntries: { userId: number; windowEnd: string; dataType: unknown }[] = [];
+      for (const user of eligibleUsers) {
+        const win = heldMap.get(user.userId);
+        if (!win) continue;
+        if (isWithinQuietHours(user.timezone!, quietStart, quietEnd)) continue;
+        for (const article of articles) {
+          if (!(article.translatedTitle ?? article.rephrasedTitle)) continue;
+          heldEntries.push({ userId: user.userId, windowEnd: win.end, dataType: 'news_breaking' });
+        }
+      }
+      const ledgered = await holdPushes(heldEntries);
+      if (ledgered.size > 0) {
+        stats.shabbatHeld = heldEntries.filter((e) => ledgered.has(e.userId)).length;
+        eligibleUsers = eligibleUsers.filter((u) => !ledgered.has(u.userId));
+      }
+    }
+  } catch (err) {
+    pushLog.warn({ err }, 'shabbat gate failed — dispatching normally');
+  }
 
   // ── Pre-fetch badge counts (Pitfall 6 — batched, not per-user) ────
   const userIds = eligibleUsers.map((u) => u.userId);
@@ -293,6 +324,7 @@ export async function dispatchBreakingPushes(
       skipped_cooldown: stats.skippedCooldown,
       skipped_quota: stats.skippedQuota,
       skipped_stale: stats.skippedStale,
+      shabbat_held: stats.shabbatHeld,
       expo_errors: stats.expoErrors,
     },
     'Push dispatch sweep complete',

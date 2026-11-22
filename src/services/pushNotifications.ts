@@ -8,6 +8,7 @@ import { notificationPreferences, notifications, deviceTokens } from '../db/sche
 import { eq, and, sql, inArray } from 'drizzle-orm';
 import { sendFcmDataMessage, sendFcmNotificationMessage } from './fcm';
 import { getBellSummary, getBellSummaries, bellTotal } from './notificationSummary';
+import { filterShabbatHeld, holdPushes, type BadgeOnlyMessage } from './shabbat/gate';
 
 const log = logger.child({ module: 'push' });
 
@@ -103,7 +104,7 @@ export function resolveGroupAvatar(
 }
 
 export async function sendPushNotifications(
-  messages: PushMessage[]
+  messages: (PushMessage | BadgeOnlyMessage)[]
 ): Promise<ExpoTicket[]> {
   if (messages.length === 0) return [];
 
@@ -136,6 +137,18 @@ export async function sendPushNotifications(
   } catch (err) {
     log.error({ err }, 'Failed to send push notifications');
     return [];
+  }
+}
+
+/**
+ * Phase 45 D-14: silent badge-only push (no title/body/sound/data) for iOS tokens of users in a
+ * Shabbat/Yom Tov window. Uses the same Expo transport; deliberately NOT routed through the
+ * Shabbat gate (it is the gate's own side channel) and never ledgered.
+ */
+export async function sendBadgeOnlyPushes(messages: BadgeOnlyMessage[]): Promise<void> {
+  const CHUNK_SIZE = 100;
+  for (let i = 0; i < messages.length; i += CHUNK_SIZE) {
+    await sendPushNotifications(messages.slice(i, i + CHUNK_SIZE));
   }
 }
 
@@ -222,6 +235,17 @@ export async function deliverPersonPush(args: {
 }): Promise<void> {
   const { recipientId, legacyToken, message } = args;
 
+  // Phase 45 Shabbat/Yom Tov gate (fail-open): a held push is ledgered, never sent.
+  try {
+    const win = (await filterShabbatHeld([recipientId])).get(recipientId);
+    if (win) {
+      const ledgered = await holdPushes([{ userId: recipientId, windowEnd: win.end, dataType: message.data?.type }]);
+      if (ledgered.has(recipientId)) return;
+    }
+  } catch (err) {
+    log.warn({ err }, '[shabbat] gate failed — delivering');
+  }
+
   if (!androidFcmEnabled()) {
     if (legacyToken?.startsWith('ExponentPushToken[')) {
       await sendPushNotifications([message]);
@@ -262,6 +286,23 @@ export async function deliverPersonPushBatch(items: {
 }[]): Promise<void> {
   if (items.length === 0) return;
   const CHUNK_SIZE = 100;
+
+  // Phase 45 Shabbat/Yom Tov gate (fail-open): held recipients are ledgered and dropped from
+  // the fan-out; everyone else is delivered exactly as before.
+  try {
+    const heldMap = await filterShabbatHeld(items.map((it) => it.recipientId));
+    if (heldMap.size > 0) {
+      const ledgered = await holdPushes(
+        items
+          .filter((it) => heldMap.has(it.recipientId))
+          .map((it) => ({ userId: it.recipientId, windowEnd: heldMap.get(it.recipientId)!.end, dataType: it.message.data?.type })),
+      );
+      if (ledgered.size > 0) items = items.filter((it) => !ledgered.has(it.recipientId));
+      if (items.length === 0) return;
+    }
+  } catch (err) {
+    log.warn({ err }, '[shabbat] gate failed — delivering');
+  }
 
   if (!androidFcmEnabled()) {
     const pushMessages = items
@@ -333,7 +374,22 @@ export async function sendPushToUser(
   body: string,
   data?: Record<string, unknown>,
   userId?: number,
+  options?: { bypassShabbatGate?: boolean },
 ): Promise<void> {
+  // Phase 45 Shabbat/Yom Tov gate (fail-open). Only user-addressed pushes can be gated; the
+  // summary push itself passes bypassShabbatGate so it is never held or re-ledgered.
+  if (userId !== undefined && !options?.bypassShabbatGate) {
+    try {
+      const win = (await filterShabbatHeld([userId])).get(userId);
+      if (win) {
+        const ledgered = await holdPushes([{ userId, windowEnd: win.end, dataType: data?.type }]);
+        if (ledgered.has(userId)) return;
+      }
+    } catch (err) {
+      log.warn({ err }, '[shabbat] gate failed — delivering');
+    }
+  }
+
   // Flag OFF → verbatim legacy Expo-only behavior (byte-for-byte, plan-check F5).
   if (!androidFcmEnabled()) {
     if (!expoPushToken) return;
