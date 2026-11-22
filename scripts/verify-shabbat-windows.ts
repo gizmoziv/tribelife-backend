@@ -126,7 +126,113 @@ async function main(): Promise<void> {
 }
 
 async function locationAndProviderChecks(): Promise<void> {
-  // placeholder, filled in with Task 2
+  // Never let this offline script reach a real Redis.
+  delete process.env.REDIS_URL;
+  delete process.env.REDIS_URL_DEV;
+  const { resolveShabbatLocation } = await import('../src/services/shabbat/location');
+  const provider = await import('../src/services/shabbat/windowProvider');
+
+  const base = { candleGeonameid: null, candleLat: null, candleLon: null, candleLabel: null, timezone: null };
+
+  // L1: geonameid wins over lat/lon.
+  const l1 = resolveShabbatLocation({
+    ...base, candleGeonameid: 281184, candleLat: 40.7, candleLon: -74, candleLabel: 'Jerusalem', timezone: 'America/New_York',
+  });
+  check('L1 geonameid wins', l1.source === 'city' && l1.key === 'gid:281184' && l1.label === 'Jerusalem' && 'geonameid' in l1.query, l1);
+
+  // L2: lat/lon gets a tz-lookup tzid (not the profile timezone).
+  const l2 = resolveShabbatLocation({ ...base, candleLat: 32.08, candleLon: 34.78, timezone: 'America/New_York' });
+  check(
+    'L2 gps tzid from tz-lookup',
+    l2.source === 'gps' && 'tzid' in l2.query && l2.query.tzid === 'Asia/Jerusalem' && l2.key === 'll:32.08,34.78' && l2.label === 'your saved location',
+    l2,
+  );
+
+  // L3: Los Angeles timezone -> LA principal city, not NYC.
+  const l3 = resolveShabbatLocation({ ...base, timezone: 'America/Los_Angeles' });
+  check(
+    'L3 LA timezone principal city',
+    l3.source === 'timezone' && l3.label === 'Los Angeles' && l3.key === 'tz:America/Los_Angeles' &&
+      'lat' in l3.query && Math.abs(l3.query.lat - 34.05) < 0.1 && Math.abs(l3.query.lon + 118.24) < 0.1 && l3.query.tzid === 'America/Los_Angeles',
+    l3,
+  );
+
+  // L4: alias missing from zone.tab -> region geonameid fallback (NYC for US/Eastern).
+  const l4 = resolveShabbatLocation({ ...base, timezone: 'US/Eastern' });
+  check('L4 alias falls back to region geonameid', l4.source === 'timezone' && 'geonameid' in l4.query && l4.key.startsWith('gid:'), l4);
+
+  // L5: null timezone -> geonameid fallback.
+  const l5 = resolveShabbatLocation(base);
+  check('L5 null timezone falls back to geonameid', l5.source === 'timezone' && 'geonameid' in l5.query && l5.label === 'your timezone', l5);
+
+  // L6: Asia/Jerusalem zone resolves to Jerusalem lat/lon with the Israel tzid.
+  const l6 = resolveShabbatLocation({ ...base, timezone: 'Asia/Jerusalem' });
+  check('L6 Israel timezone', l6.label === 'Jerusalem' && 'tzid' in l6.query && l6.query.tzid === 'Asia/Jerusalem', l6);
+
+  // L7: out-of-range lat/lon with a valid profile timezone does not throw.
+  const l7 = resolveShabbatLocation({ ...base, candleLat: 999, candleLon: 999, timezone: 'Europe/London' });
+  check('L7 bad coords do not throw', l7.key.length > 0, l7);
+
+  // U1-U4: URL shape follows the candle-card convention.
+  const s = new Date('2026-09-24T00:00:00Z');
+  const e = new Date('2026-10-15T00:00:00Z');
+  const urlGid = provider.hebcalRangeUrl(l1, s, e);
+  check('U1 M=on and c=on present', urlGid.includes('&M=on') && urlGid.includes('&c=on'), urlGid);
+  check('U2 no i= / b= params', !urlGid.includes('i=on') && !urlGid.includes('&b='), urlGid);
+  check('U3 geonameid + date range', urlGid.includes('&geonameid=281184') && urlGid.includes('&start=2026-09-24') && urlGid.includes('&end=2026-10-15'), urlGid);
+  const urlLl = provider.hebcalRangeUrl(l3, s, e);
+  check('U4 lat/lon url carries tzid', urlLl.includes('&latitude=') && urlLl.includes('&longitude=') && urlLl.includes('&tzid=America%2FLos_Angeles'), urlLl);
+
+  // P1: provider fail-open — fetch throws -> [] and no throw.
+  const now = new Date('2026-09-26T12:00:00Z');
+  provider.__clearMemCacheForTest();
+  provider.__setFetchForTest(async () => {
+    throw new Error('network down');
+  });
+  let threw = false;
+  let failOpen: ShabbatWindow[] | null = null;
+  try {
+    failOpen = await provider.getShabbatWindows(l1, now);
+  } catch {
+    threw = true;
+  }
+  check('P1 fail-open on fetch error', !threw && Array.isArray(failOpen) && failOpen.length === 0, { threw, failOpen });
+
+  // P2: non-200 -> [].
+  provider.__clearMemCacheForTest();
+  provider.__setFetchForTest(async () => ({ ok: false, status: 503, json: async () => ({}) }));
+  check('P2 fail-open on HTTP 503', (await provider.getShabbatWindows(l1, now)).length === 0);
+
+  // P3: success path returns windows and the second call is served from cache.
+  provider.__clearMemCacheForTest();
+  let calls = 0;
+  const jerusalemJson = JSON.parse(fs.readFileSync(path.join(__dirname, 'fixtures', 'hebcal-jerusalem-sukkot-2026.json'), 'utf8'));
+  provider.__setFetchForTest(async () => {
+    calls++;
+    return { ok: true, status: 200, json: async () => jerusalemJson };
+  });
+  const first = await provider.getShabbatWindows(l1, now);
+  const second = await provider.getShabbatWindows(l1, now);
+  check('P3 success returns windows', first.length === 2 && first[0].end === '2026-09-26T19:07:00+03:00', first);
+  check('P3b one fetch per location key (cached)', calls === 1 && second.length === 2, { calls });
+
+  // P4: a failure is negative-cached (no hammering of Hebcal).
+  provider.__clearMemCacheForTest();
+  calls = 0;
+  provider.__setFetchForTest(async () => {
+    calls++;
+    throw new Error('boom');
+  });
+  await provider.getShabbatWindows(l1, now);
+  await provider.getShabbatWindows(l1, now);
+  check('P4 negative cache', calls === 1, { calls });
+
+  // P5: hostile JSON body does not throw.
+  provider.__clearMemCacheForTest();
+  provider.__setFetchForTest(async () => ({ ok: true, status: 200, json: async () => ({ items: 'nope' }) }));
+  check('P5 hostile JSON -> []', (await provider.getShabbatWindows(l1, now)).length === 0);
+
+  provider.__setFetchForTest(null);
 }
 
 main().catch((err) => {
