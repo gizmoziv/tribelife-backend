@@ -73,15 +73,19 @@ function blockedWord(r: Row, raw: string): string | null {
   check('PH4 phrase boundary: "gift cards" !~ "gift card"', blockedWord(row({ shopifyId: 11, title: 'Gift cards' }), 'gift card') === null);
 }
 
-// ── fields: tags / productType / vendor ───────────────────────────────────
+// ── fields: TITLE only (tags / productType / vendor are NOT matched) ──────
 {
   check('F1 title match', blockedWord(row({ shopifyId: 12, title: 'Bacon Holder' }), 'bacon') === 'bacon');
-  check('F2 tag match', blockedWord(row({ shopifyId: 13, tags: ['kitchen', 'Bacon'] }), 'bacon') === 'bacon');
-  check('F3 tag phrase match as one tag', blockedWord(row({ shopifyId: 14, tags: ['gift card'] }), 'gift card') === 'gift card');
-  check('F4 productType match', blockedWord(row({ shopifyId: 15, productType: 'Bacon Accessories' }), 'bacon') === 'bacon');
-  check('F5 vendor match', blockedWord(row({ shopifyId: 16, vendor: 'Bacon Co' }), 'bacon') === 'bacon');
+  check('F2 tag match → NOT blocked', blockedWord(row({ shopifyId: 13, tags: ['kitchen', 'Bacon'] }), 'bacon') === null);
+  check('F3 tag phrase → NOT blocked', blockedWord(row({ shopifyId: 14, tags: ['gift card'] }), 'gift card') === null);
+  check('F4 productType match → NOT blocked', blockedWord(row({ shopifyId: 15, productType: 'Bacon Accessories' }), 'bacon') === null);
+  check('F5 vendor match → NOT blocked', blockedWord(row({ shopifyId: 16, vendor: 'Bacon Co' }), 'bacon') === null);
   check('F6 null tags/productType/vendor do not throw', blockedWord(row({ shopifyId: 17 }), 'bacon') === null);
   check('F7 tag not whole-word → no match', blockedWord(row({ shopifyId: 18, tags: ['baconator'] }), 'bacon') === null);
+  check(
+    'F8 title match still blocks when other fields are also set',
+    blockedWord(row({ shopifyId: 39, title: 'Bacon Holder', tags: ['x'], productType: 'y', vendor: 'z' }), 'bacon') === 'bacon',
+  );
 }
 
 // ── description is NOT matched ────────────────────────────────────────────
@@ -95,7 +99,7 @@ function blockedWord(r: Row, raw: string): string | null {
   check('H1 Hebrew whole word ~ title', blockedWord(row({ shopifyId: 20, title: 'חזיר טרי' }), 'חזיר') === 'חזיר');
   check('H2 Hebrew word !~ longer Hebrew word (boundary)', blockedWord(row({ shopifyId: 21, title: 'חזירון' }), 'חזיר') === null);
   check('H3 Hebrew word between Latin + punctuation', blockedWord(row({ shopifyId: 22, title: 'Mug (חזיר)' }), 'חזיר') === 'חזיר');
-  check('H4 Hebrew in tag', blockedWord(row({ shopifyId: 23, tags: ['חזיר'] }), 'חזיר') === 'חזיר');
+  check('H4 Hebrew in tag → NOT blocked', blockedWord(row({ shopifyId: 23, tags: ['חזיר'] }), 'חזיר') === null);
   check('H5 Latin entry adjacent to Hebrew letters is not a boundary', blockedWord(row({ shopifyId: 24, title: 'דpork' }), 'pork') === null);
 }
 
@@ -130,11 +134,12 @@ function blockedWord(r: Row, raw: string): string | null {
 {
   const rows = [
     row({ shopifyId: 34, title: 'Pork Rinds' }),
-    row({ shopifyId: 35, title: 'Mug', tags: ['gift card'] }),
+    row({ shopifyId: 35, title: 'Digital Gift Card' }),
     row({ shopifyId: 36, title: 'Kippah' }),
+    row({ shopifyId: 40, title: 'Mug', tags: ['gift card', 'pork'], vendor: 'Pork Co' }), // non-title fields ignored → kept
   ];
   const { kept, blocked } = filterBlockedRows(rows, 'pork, gift card');
-  check('S1 kept only unmatched', kept.length === 1 && kept[0].shopifyId === 36, kept.map((k) => k.shopifyId));
+  check('S1 kept only unmatched', kept.length === 2 && kept[0].shopifyId === 36 && kept[1].shopifyId === 40, kept.map((k) => k.shopifyId));
   check(
     'S2 blocked carries the matched word',
     blocked.length === 2 && blocked[0].word === 'pork' && blocked[1].word === 'gift card',
@@ -144,7 +149,7 @@ function blockedWord(r: Row, raw: string): string | null {
 
 // ── all-blocked: filter reports kept=0 (esekSync then skips reconcile) ────
 {
-  const rows = [row({ shopifyId: 37, title: 'Pork A' }), row({ shopifyId: 38, vendor: 'Pork Co' })];
+  const rows = [row({ shopifyId: 37, title: 'Pork A' }), row({ shopifyId: 38, title: 'Pork B' })];
   const { kept, blocked } = filterBlockedRows(rows, 'pork');
   check('A1 all blocked → kept empty, blocked == input', kept.length === 0 && blocked.length === 2, { kept: kept.length, blocked: blocked.length });
   // Sync-level policy (see esekSync.ts): fetched > 0 && kept === 0 → warn, skip upsert + reconcile.

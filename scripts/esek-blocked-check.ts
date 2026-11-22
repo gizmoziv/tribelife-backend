@@ -3,7 +3,8 @@
  *    PgBouncer). Do NOT run from an agent or automation.
  *
  * Check products ALREADY in esek_products against the Esek blocked words, without waiting
- * for the next sync. Uses the SAME matcher as the sync (src/services/esek/esekFilter.ts).
+ * for the next sync. Uses the SAME matcher as the sync (src/services/esek/esekFilter.ts),
+ * which matches whole words in the product TITLE only.
  *
  * Words: ESEK_BLOCKED_WORDS (env) by default; --words "a,b,c" overrides it (preview a list
  * before setting it).

@@ -2,7 +2,8 @@
  * esekBlockedCheck — pure helpers for scripts/esek-blocked-check.ts.
  *
  * No I/O, no logger, no DB: safe to import from an offline verify script.
- * All matching is delegated to esekFilter.findBlockedWord (no duplicated regex logic).
+ * All matching is delegated to esekFilter.findBlockedWord (no duplicated regex logic);
+ * matching is on the product title only, so every match is a title match.
  */
 
 import {
@@ -16,13 +17,10 @@ export interface CheckRow extends FilterableRow {
   handle: string;
 }
 
-export type MatchField = 'title' | 'product_type' | 'vendor' | 'tags';
-
 export interface MatchEntry {
   shopifyId: string;
   title: string;
   word: string;
-  field: MatchField;
 }
 
 export interface CliArgs {
@@ -67,29 +65,13 @@ export function dbHostLabel(connectionString: string | undefined): string {
   }
 }
 
-const FIELD_ORDER: Array<{ field: MatchField; only: (r: FilterableRow) => FilterableRow }> = [
-  { field: 'title', only: (r) => ({ title: r.title, productType: null, vendor: null, tags: null }) },
-  { field: 'product_type', only: (r) => ({ title: '', productType: r.productType, vendor: null, tags: null }) },
-  { field: 'vendor', only: (r) => ({ title: '', productType: null, vendor: r.vendor, tags: null }) },
-  { field: 'tags', only: (r) => ({ title: '', productType: null, vendor: null, tags: r.tags }) },
-];
-
-/** Which field the (already matched) word hit, using the same matcher on single-field views of the row. */
-function matchedField(row: FilterableRow, matcher: BlockedMatcher): MatchField {
-  for (const { field, only } of FIELD_ORDER) {
-    if (findBlockedWord(only(row), [matcher]) !== null) return field;
-  }
-  return 'title'; // unreachable when findBlockedWord matched; defensive default
-}
-
 /** Run every row through findBlockedWord; return one entry per blocked row. */
 export function classifyRows(rows: CheckRow[], matchers: BlockedMatcher[]): MatchEntry[] {
   const out: MatchEntry[] = [];
   for (const row of rows) {
     const word = findBlockedWord(row, matchers);
     if (word === null) continue;
-    const matcher = matchers.find((m) => m.word === word)!;
-    out.push({ shopifyId: row.shopifyId, title: row.title, word, field: matchedField(row, matcher) });
+    out.push({ shopifyId: row.shopifyId, title: row.title, word });
   }
   return out;
 }
@@ -101,11 +83,11 @@ export function countByWord(matches: MatchEntry[]): Array<[string, number]> {
   return [...counts.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
 }
 
-/** Fixed-width text table: shopify_id | title | matched word | field. */
+/** Fixed-width text table: shopify_id | title | matched word. */
 export function formatMatchTable(matches: MatchEntry[], maxTitle = 60): string {
   const clip = (s: string) => (s.length > maxTitle ? `${s.slice(0, maxTitle - 1)}…` : s);
-  const rows = matches.map((m) => [m.shopifyId, clip(m.title), m.word, m.field]);
-  const header = ['shopify_id', 'title', 'matched word', 'field'];
+  const rows = matches.map((m) => [m.shopifyId, clip(m.title), m.word]);
+  const header = ['shopify_id', 'title', 'matched word'];
   const all = [header, ...rows];
   const widths = header.map((_, c) => Math.max(...all.map((r) => r[c].length)));
   const line = (r: string[]) => r.map((cell, c) => cell.padEnd(widths[c])).join('  ').trimEnd();

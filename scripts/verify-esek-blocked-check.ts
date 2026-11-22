@@ -66,26 +66,31 @@ const row = (shopifyId: string, p: Partial<CheckRow> & { title: string }): Check
   const matchers = buildBlockedMatchers(parseBlockedWords('bacon, שרימפ, pork chop'));
   const rows: CheckRow[] = [
     row('1', { title: 'Bacon Bits' }),
-    row('2', { title: 'Nice Hat', tags: ['kids', 'Bacon'] }),
-    row('3', { title: 'Mug', vendor: 'Pork  Chop Co' }),
-    row('4', { title: 'Cap', productType: 'שרימפ' }),
+    row('2', { title: 'Nice Hat', tags: ['kids', 'Bacon'] }), // tag only → NOT matched
+    row('3', { title: 'Mug', vendor: 'Pork  Chop Co' }), // vendor only → NOT matched
+    row('4', { title: 'Cap', productType: 'שרימפ' }), // productType only → NOT matched
     row('5', { title: 'Baconator' }), // substring, not whole word → no match
     row('6', { title: 'Plain' }),
+    row('7', { title: 'Pork  Chop Platter' }), // phrase across multiple spaces
+    row('8', { title: 'שרימפ מיוחד' }), // Hebrew title
   ];
   const m = classifyRows(rows, matchers);
-  check('classify-count', m.length === 4, m);
+  check('classify-count', m.length === 3, m);
   const by = (id: string) => m.find((x) => x.shopifyId === id);
-  check('classify-title', by('1')?.field === 'title' && by('1')?.word === 'bacon', by('1'));
-  check('classify-tags', by('2')?.field === 'tags', by('2'));
-  check('classify-vendor', by('3')?.field === 'vendor' && by('3')?.word === 'pork chop', by('3'));
-  check('classify-product-type', by('4')?.field === 'product_type', by('4'));
+  check('classify-title', by('1')?.word === 'bacon', by('1'));
+  check('classify-tags-ignored', by('2') === undefined, by('2'));
+  check('classify-vendor-ignored', by('3') === undefined, by('3'));
+  check('classify-product-type-ignored', by('4') === undefined, by('4'));
+  check('classify-phrase-title', by('7')?.word === 'pork chop', by('7'));
+  check('classify-hebrew-title', by('8')?.word === 'שרימפ', by('8'));
   check('classify-no-substring', by('5') === undefined && by('6') === undefined);
   const counts = countByWord(m);
-  check('count-by-word', JSON.stringify(counts) === JSON.stringify([['bacon', 2], ['pork chop', 1], ['שרימפ', 1]]), counts);
+  check('count-by-word', JSON.stringify(counts) === JSON.stringify([['bacon', 1], ['pork chop', 1], ['שרימפ', 1]]), counts);
   const table = formatMatchTable(m);
   check('table-header', table.split('\n')[0].startsWith('shopify_id'), table);
+  check('table-no-field-column', !table.split('\n')[0].includes('field'), table);
   check('table-rows', table.split('\n').length === 2 + m.length, table);
-  const long = formatMatchTable([{ shopifyId: '9', title: 'x'.repeat(100), word: 'w', field: 'title' }], 10);
+  const long = formatMatchTable([{ shopifyId: '9', title: 'x'.repeat(100), word: 'w' }], 10);
   check('table-clips-title', long.includes('xxxxxxxxx…') && !long.includes('x'.repeat(11)), long);
   check('classify-empty-matchers', classifyRows(rows, []).length === 0);
 }

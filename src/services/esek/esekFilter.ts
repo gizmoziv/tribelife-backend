@@ -4,13 +4,16 @@
  * No I/O, no logger, no DB: safe to import from an offline verify script.
  *
  * Rule: an entry from ESEK_BLOCKED_WORDS blocks a product when it matches as a WHOLE
- * word / phrase (case-insensitive) in the product's title, any tag, productType or
- * vendor. The description is intentionally NOT inspected. Boundaries are Unicode-aware
+ * word / phrase (case-insensitive) in the product TITLE only. Tags, productType, vendor
+ * and the description are intentionally NOT inspected. Boundaries are Unicode-aware
  * ((?<![\p{L}\p{N}]) / (?![\p{L}\p{N}]) with the `u` flag) because \b is ASCII-only and
  * would misbehave on Hebrew text.
  */
 
-/** Minimal row shape the filter needs (EsekRow satisfies it structurally). */
+/**
+ * Row shape callers pass (EsekRow satisfies it structurally). Only `title` is inspected;
+ * the other fields are accepted for caller compatibility and deliberately ignored.
+ */
 export interface FilterableRow {
   title: string;
   productType: string | null;
@@ -62,23 +65,15 @@ export function buildBlockedMatchers(words: string[]): BlockedMatcher[] {
   });
 }
 
-/** Return the first blocked entry matching the row's title/tags/productType/vendor, else null. */
+/** Return the first blocked entry matching the row's TITLE, else null. */
 export function findBlockedWord(
   row: FilterableRow,
   matchers: BlockedMatcher[],
 ): string | null {
-  if (matchers.length === 0) return null;
-  const fields: string[] = [];
-  if (row.title) fields.push(row.title);
-  if (row.productType) fields.push(row.productType);
-  if (row.vendor) fields.push(row.vendor);
-  for (const tag of row.tags ?? []) {
-    if (tag) fields.push(tag);
-  }
+  if (matchers.length === 0 || !row.title) return null;
+  const title = row.title.normalize('NFC');
   for (const m of matchers) {
-    for (const f of fields) {
-      if (m.regex.test(f.normalize('NFC'))) return m.word;
-    }
+    if (m.regex.test(title)) return m.word;
   }
   return null;
 }
