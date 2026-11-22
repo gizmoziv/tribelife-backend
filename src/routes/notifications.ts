@@ -18,11 +18,24 @@ import { getIO } from '../lib/socketRegistry';
 import { emitReadForConversations } from '../socket/receipts';
 import { getBellSummary } from '../services/notificationSummary';
 import logger from '../lib/logger';
+import { resolveShabbatLocation } from '../services/shabbat/location';
+import { resolveUserWindow } from '../services/shabbat/gate';
 
 const router = Router();
 router.use(requireAuth);
 // Phase 34 (D-17): pending/rejected users are blocked server-side, independent of the mobile block screen.
 router.use(requireApprovedAccess);
+
+// Phase 45: additive Shabbat fields on the preferences payload (old clients ignore them).
+function withShabbatFields<T extends { shabbatModeEnabled: boolean; shabbatAnnouncementSeenAt: Date | null }>(
+  prefs: T,
+): T & { shabbatMode: boolean; shabbatAnnouncementSeen: boolean } {
+  return {
+    ...prefs,
+    shabbatMode: prefs.shabbatModeEnabled,
+    shabbatAnnouncementSeen: prefs.shabbatAnnouncementSeenAt != null,
+  };
+}
 
 // ── Get notifications for current user ────────────────────────────────────
 router.get('/', async (req: AuthRequest, res: Response): Promise<void> => {
@@ -473,7 +486,59 @@ router.get('/preferences', async (req: AuthRequest, res: Response): Promise<void
       .returning();
   }
 
-  res.json(prefs);
+  res.json(withShabbatFields(prefs));
+});
+
+// ── Shabbat & Yom Tov Mode status (Phase 45 SHAB-01/08/09) ─────────────────
+// Everything is keyed by req.user.id (T-45-05). `location` exposes only the source + the
+// user-visible label (T-45-08), never coordinates. `active` is true only when the mode is ON
+// and the user is inside a window RIGHT NOW (same evaluation as the push gate, incl. the
+// SHABBAT_TEST_WINDOW_* UAT override), so the UI can show "Paused now".
+router.get('/shabbat-status', async (req: AuthRequest, res: Response): Promise<void> => {
+  const userId = req.user!.id;
+  try {
+    const [row] = await db
+      .select({
+        shabbatModeEnabled: notificationPreferences.shabbatModeEnabled,
+        shabbatAnnouncementSeenAt: notificationPreferences.shabbatAnnouncementSeenAt,
+      })
+      .from(notificationPreferences)
+      .where(eq(notificationPreferences.userId, userId))
+      .limit(1);
+
+    const [profile] = await db
+      .select({
+        candleGeonameid: userProfiles.candleGeonameid,
+        candleLat: userProfiles.candleLat,
+        candleLon: userProfiles.candleLon,
+        candleLabel: userProfiles.candleLabel,
+        timezone: userProfiles.timezone,
+      })
+      .from(userProfiles)
+      .where(eq(userProfiles.userId, userId))
+      .limit(1);
+
+    const enabled = row?.shabbatModeEnabled ?? false;
+    const loc = resolveShabbatLocation({
+      candleGeonameid: profile?.candleGeonameid ?? null,
+      candleLat: profile?.candleLat ?? null,
+      candleLon: profile?.candleLon ?? null,
+      candleLabel: profile?.candleLabel ?? null,
+      timezone: profile?.timezone ?? null,
+    });
+    const { active, next } = await resolveUserWindow(userId, loc, new Date(), { force: enabled });
+
+    res.json({
+      enabled,
+      announcementSeen: row?.shabbatAnnouncementSeenAt != null,
+      location: { source: loc.source, label: loc.label },
+      active: enabled && active !== null,
+      nextWindow: next ? { start: next.start, end: next.end } : null,
+    });
+  } catch (err) {
+    logger.child({ module: 'shabbat' }).error({ err, userId }, 'shabbat-status failed');
+    res.status(500).json({ error: 'Failed to load Shabbat status' });
+  }
 });
 
 // ── Update notification preferences ────────────────────────────────────────
@@ -483,11 +548,15 @@ router.put('/preferences', async (req: AuthRequest, res: Response): Promise<void
   // groupsPush added per D-15 — gates plain-message group push (16-06 column).
   // readReceipts added per PRIV-01 — server-side toggle gating DM message:read
   // (column default stays true; absence here leaves the existing value untouched).
-  const { beaconMatchesPush, dmsPush, groupsPush, readReceipts } = req.body as {
+  // shabbatMode / shabbatAnnouncementSeen added per Phase 45 (SHAB-01, D-11); both are
+  // type-checked (a non-boolean is ignored, never coerced). Always the caller's own row.
+  const { beaconMatchesPush, dmsPush, groupsPush, readReceipts, shabbatMode, shabbatAnnouncementSeen } = req.body as {
     beaconMatchesPush?: boolean;
     dmsPush?: boolean;
     groupsPush?: boolean;
     readReceipts?: boolean;
+    shabbatMode?: unknown;
+    shabbatAnnouncementSeen?: unknown;
   };
 
   const updates: Partial<typeof notificationPreferences.$inferInsert> = {};
@@ -495,6 +564,8 @@ router.put('/preferences', async (req: AuthRequest, res: Response): Promise<void
   if (dmsPush !== undefined) updates.dmsPush = dmsPush;
   if (groupsPush !== undefined) updates.groupsPush = groupsPush;
   if (readReceipts !== undefined) updates.readReceipts = readReceipts;
+  if (typeof shabbatMode === 'boolean') updates.shabbatModeEnabled = shabbatMode;
+  if (shabbatAnnouncementSeen === true) updates.shabbatAnnouncementSeenAt = new Date();
 
   const existing = await db
     .select({ id: notificationPreferences.id })
@@ -507,7 +578,7 @@ router.put('/preferences', async (req: AuthRequest, res: Response): Promise<void
       .insert(notificationPreferences)
       .values({ userId, ...updates })
       .returning();
-    res.json(prefs);
+    res.json(withShabbatFields(prefs));
     return;
   }
 
@@ -517,7 +588,7 @@ router.put('/preferences', async (req: AuthRequest, res: Response): Promise<void
     .where(eq(notificationPreferences.userId, userId))
     .returning();
 
-  res.json(prefs);
+  res.json(withShabbatFields(prefs));
 });
 
 export default router;
