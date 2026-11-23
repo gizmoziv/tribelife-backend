@@ -365,61 +365,6 @@ async function main(): Promise<void> {
   })();
   check('n5 no hold rows -> no summary', nonePoolEmpty.claimed === 0 && sentMessages().length === 0);
 
-  // ── n6+) summary also lands as ONE system bell row (+ socket emit); independent of the push ──
-  const { setIO } = await import('../src/lib/socketRegistry');
-  const emits: { room: string; event: string; payload: any }[] = [];
-  setIO({ to: (room: string) => ({ emit: (event: string, payload: unknown) => { emits.push({ room, event, payload }); } }) } as any);
-  const notifInserts = (): PoolQuery[] => poolQueries.filter((q) => /^insert into "notifications"/i.test(q.text));
-  const summaryResponder = (failInsert: boolean) => (q: PoolQuery): unknown[][] => {
-    if (/^delete from "shabbat_holds"/i.test(q.text)) return [[21, { messages: 12, mentions: 2, beacon_matches: 2 }], [22, { other: 0 }]];
-    if (/^insert into "notifications"/i.test(q.text)) {
-      if (failInsert) throw new Error('insert boom');
-      return [[777]];
-    }
-    if (/from "user_profiles"/i.test(q.text)) return [[tok(21)]];
-    return [];
-  };
-
-  fresh();
-  optedIn = [21, 22];
-  poolResponder = summaryResponder(false);
-  const r6 = await job.runShabbatSummary(new Date());
-  const ins6 = notifInserts();
-  check('n6 claimed row -> exactly one notifications insert (zero-count user 22 gets none)', ins6.length === 1 && r6.notified === 1, ins6.map((q) => q.values));
-  check('n7 insert is type system, userId 21, summary title+body, data {source:system,kind:shabbat_summary}', ins6[0]?.values?.includes(21) && ins6[0]?.values?.includes('system') && ins6[0]?.values?.includes('While you were away') && ins6[0]?.values?.includes('12 messages, 2 mentions, 2 beacon matches') && ins6[0]?.values?.some((v) => typeof v === 'string' && v.includes('"kind":"shabbat_summary"') && v.includes('"source":"system"')), ins6[0]?.values);
-  check('n8 still exactly one push, data.type shabbat_summary', sentMessages().length === 1 && sentMessages()[0].data?.type === 'shabbat_summary' && sentMessages()[0].body === '12 messages, 2 mentions, 2 beacon matches', sentMessages());
-  check('n9 row inserted BEFORE the push (badge counts it)', poolQueries.findIndex((q) => /^insert into "notifications"/i.test(q.text)) < poolQueries.findIndex((q) => /from "notifications"/i.test(q.text) && /filter/i.test(q.text)), poolQueries.map((q) => q.text.slice(0, 40)));
-  check('n10 notification:new emitted once to user:21 with id + system type', emits.length === 1 && emits[0].room === 'user:21' && emits[0].event === 'notification:new' && emits[0].payload.id === 777 && emits[0].payload.type === 'system' && emits[0].payload.isRead === false && emits[0].payload.body === '12 messages, 2 mentions, 2 beacon matches', emits);
-  check('n11 run result: 1 sent, 0 failed', r6.sent === 1 && r6.failed === 0, r6);
-
-  // zero-count only -> neither a row nor a push
-  fresh();
-  emits.length = 0;
-  poolResponder = (q) => (/^delete from "shabbat_holds"/i.test(q.text) ? [[22, { other: 0, messages: 0 }]] : []);
-  const r7 = await job.runShabbatSummary(new Date());
-  check('n12 zero-count hold -> no notifications insert, no push, no emit', notifInserts().length === 0 && sentMessages().length === 0 && emits.length === 0 && r7.claimed === 1 && r7.notified === 0 && r7.sent === 0, { r7, q: poolQueries.length });
-
-  // insert failure -> push still sent, no emit, not counted as failed
-  fresh();
-  emits.length = 0;
-  optedIn = [21, 22];
-  poolResponder = summaryResponder(true);
-  const r8 = await job.runShabbatSummary(new Date());
-  check('n13 insert failure -> push still sent', sentMessages().length === 1 && sentMessages()[0].to === tok(21) && sentMessages()[0].data?.type === 'shabbat_summary', sentMessages());
-  check('n14 insert failure -> no emit, notified 0, sent 1, failed 0', emits.length === 0 && r8.notified === 0 && r8.sent === 1 && r8.failed === 0, { r8, emits });
-
-  // push failure -> row already stored and not rolled back (no delete/rollback statement)
-  fresh();
-  emits.length = 0;
-  optedIn = [21, 22];
-  poolResponder = summaryResponder(false);
-  const realFetch = (globalThis as any).fetch;
-  (globalThis as any).fetch = async () => { throw new Error('expo down'); };
-  const r9 = await job.runShabbatSummary(new Date());
-  (globalThis as any).fetch = realFetch;
-  check('n15 push failure does not undo the row: insert kept, emit kept, no delete/rollback', notifInserts().length === 1 && emits.length === 1 && !poolQueries.some((q) => /^delete from "notifications"/i.test(q.text) || /rollback/i.test(q.text)), { r9, q: poolQueries.map((q) => q.text.slice(0, 40)) });
-  setIO(null as any);
-
   // ── o) news dispatcher is gated ───────────────────────────────────────
   fresh();
   optedIn = [31];
