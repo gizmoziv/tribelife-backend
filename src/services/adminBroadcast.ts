@@ -3,7 +3,7 @@
 // Driven by POST /api/admin/notifications/broadcast (routes/admin.ts).
 import { db } from '../db';
 import { users, userProfiles, notifications } from '../db/schema';
-import { eq } from 'drizzle-orm';
+import { and, asc, eq, isNotNull, isNull, or, sql } from 'drizzle-orm';
 import logger from '../lib/logger';
 import { getIO } from '../lib/socketRegistry';
 import { sendPushToUser, androidFcmEnabled } from './pushNotifications';
@@ -36,6 +36,10 @@ interface Recipient {
 // ── Constants ───────────────────────────────────────────────────────────────
 
 const BROADCAST_INSERT_BATCH = 500;
+// Half of the candle-reminder SEND_CONCURRENCY (10): leaves pg pool headroom
+// (max 20, behind PgBouncer) for live traffic, since each sendPushToUser runs
+// ~2-3 sequential queries (Shabbat gate, bell summary, tokens) plus an Expo call.
+const BROADCAST_PUSH_CONCURRENCY = 5;
 
 // ── Helpers ─────────────────────────────────────────────────────────────────
 
@@ -101,6 +105,79 @@ async function pushOne(
   );
 }
 
+/**
+ * Full audience: completed registration (handle set and not the '_temp_<id>'
+ * onboarding handle), not banned, not a seed/demo account (users.is_seed), and
+ * APPROVED per the app's own access gate (requireApprovedAccess): access_status
+ * NULL (legacy/grandfathered, never gated) or 'approved'. 'pending' and
+ * 'rejected' are excluded. `q` is `db` or a transaction.
+ */
+function selectAudience(q: Pick<typeof db, 'select'>): Promise<Recipient[]> {
+  return q
+    .select({
+      userId: users.id,
+      handle: userProfiles.handle,
+      expoPushToken: userProfiles.expoPushToken,
+    })
+    .from(users)
+    .innerJoin(userProfiles, eq(userProfiles.userId, users.id))
+    .where(
+      and(
+        isNull(users.bannedAt),
+        eq(users.isSeed, false),
+        isNotNull(userProfiles.handle),
+        sql`${userProfiles.handle} <> ('_temp_' || ${users.id}::text)`,
+        or(isNull(userProfiles.accessStatus), eq(userProfiles.accessStatus, 'approved')),
+      ),
+    )
+    .orderBy(asc(users.id));
+}
+
+/** Background push fan-out at bounded concurrency. Never throws. */
+async function runBroadcastPush(
+  broadcastId: string,
+  targets: Recipient[],
+  idMap: Map<number, number>,
+  title: string,
+  body: string,
+  data: Record<string, unknown>,
+): Promise<void> {
+  const startedAt = Date.now();
+  let sent = 0;
+  let failed = 0;
+  try {
+    for (let i = 0; i < targets.length; i += BROADCAST_PUSH_CONCURRENCY) {
+      const slice = targets.slice(i, i + BROADCAST_PUSH_CONCURRENCY);
+      const results = await Promise.allSettled(
+        slice.map((t) => pushOne(t, idMap.get(t.userId)!, title, body, data)),
+      );
+      results.forEach((r, idx) => {
+        if (r.status === 'fulfilled') {
+          sent++;
+          return;
+        }
+        failed++;
+        if (failed <= 5) {
+          log.warn({ err: r.reason, userId: slice[idx].userId, broadcastId }, 'broadcast push failed');
+        }
+      });
+    }
+    log.info(
+      {
+        event: 'admin_broadcast_push_complete',
+        broadcastId,
+        queued: targets.length,
+        sent,
+        failed,
+        durationMs: Date.now() - startedAt,
+      },
+      'broadcast push fan-out complete',
+    );
+  } catch (err) {
+    log.error({ event: 'admin_broadcast_push_crashed', err, broadcastId, sent, failed }, 'broadcast push fan-out crashed');
+  }
+}
+
 // ── Entry point ─────────────────────────────────────────────────────────────
 
 /** Run (or preview) a System broadcast. See routes/admin.ts for the contract. */
@@ -108,7 +185,7 @@ export async function runAdminBroadcast(input: AdminBroadcastInput): Promise<Adm
   const { title, body, push, dryRun, testUserId, broadcastId } = input;
 
   if (testUserId === undefined) {
-    throw new Error('audience broadcast not wired');
+    return runAudienceBroadcast(input);
   }
 
   // ── Test send: one explicitly targeted user, repeatable, no 409 ───────────
@@ -147,4 +224,80 @@ export async function runAdminBroadcast(input: AdminBroadcastInput): Promise<Adm
     'test broadcast sent',
   );
   return { kind: 'sent', recipients: 1, pushed, test: true };
+}
+
+// ── Full-audience branch ────────────────────────────────────────────────────
+
+async function runAudienceBroadcast(input: AdminBroadcastInput): Promise<AdminBroadcastResult> {
+  const { title, body, push, dryRun, broadcastId } = input;
+
+  if (dryRun) {
+    const rows = await selectAudience(db);
+    log.info({ event: 'admin_broadcast_dry_run', broadcastId, recipients: rows.length }, 'broadcast dry run');
+    return {
+      kind: 'dry_run',
+      recipients: rows.length,
+      sample: rows
+        .slice(0, 5)
+        .map((r) => r.handle)
+        .filter((h): h is string => !!h),
+    };
+  }
+
+  const data = rowData(broadcastId, false);
+
+  // One transaction: lock → 409 check → audience → batched inserts. A failure
+  // rolls everything back, so a retry with the same broadcastId works.
+  const outcome = await db.transaction(async (tx) => {
+    // Transaction-scoped advisory lock only (released at COMMIT/ROLLBACK, so it
+    // cannot leak across the PgBouncer transaction pool). Never a session lock.
+    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${'admin-broadcast:' + broadcastId}))`);
+
+    const [existing] = await tx
+      .select({ id: notifications.id })
+      .from(notifications)
+      .where(
+        and(
+          eq(notifications.type, 'system'),
+          sql`${notifications.data}->>'broadcastId' = ${broadcastId}`,
+          sql`coalesce(${notifications.data}->>'test', '') <> 'true'`,
+        ),
+      )
+      .limit(1);
+    if (existing) return 'conflict' as const;
+
+    const recipients = await selectAudience(tx);
+    const inserted: { id: number; userId: number }[] = [];
+    for (let i = 0; i < recipients.length; i += BROADCAST_INSERT_BATCH) {
+      const batch = recipients.slice(i, i + BROADCAST_INSERT_BATCH);
+      const rows = await tx
+        .insert(notifications)
+        .values(batch.map((r) => ({ userId: r.userId, type: 'system', title, body, data })))
+        .returning({ id: notifications.id, userId: notifications.userId });
+      inserted.push(...rows);
+    }
+    return { recipients, inserted };
+  });
+
+  if (outcome === 'conflict') {
+    log.warn({ event: 'admin_broadcast_conflict', broadcastId }, 'broadcast already sent — refused');
+    return { kind: 'conflict' };
+  }
+
+  // Committed: only now emit and push.
+  const { recipients, inserted } = outcome;
+  await emitBellRows(inserted, title, body, data);
+
+  const pushTargets = push ? selectPushTargets(recipients) : [];
+  const idMap = new Map(inserted.map((r) => [r.userId, r.id] as const));
+  log.warn(
+    { event: 'admin_broadcast_sent', broadcastId, recipients: inserted.length, push, pushQueued: pushTargets.length },
+    'broadcast rows inserted',
+  );
+
+  if (pushTargets.length > 0) {
+    void runBroadcastPush(broadcastId, pushTargets, idMap, title, body, data);
+  }
+
+  return { kind: 'sent', recipients: inserted.length, pushed: pushTargets.length, test: false };
 }
