@@ -1,0 +1,81 @@
+# Admin broadcast: POST /api/admin/notifications/broadcast
+#
+# Puts a System bell notification (and optionally a push) in front of every
+# approved, registered, non-banned, non-seed user.
+#
+# Body fields:
+#   title        required, 1-80 chars
+#   body         required, 1-300 chars
+#   push         optional, default false. true = also send a push.
+#   dryRun       optional, default TRUE. You MUST pass "dryRun": false to send.
+#   testUserId   optional. Targets ONE existing user (any status). Ignores the
+#                audience rules below.
+#   broadcastId  required, 1-64 chars, e.g. 2026-11-23-feature-name
+#
+# Audience (full send and full dry run):
+#   - handle set and not the onboarding '_temp_<id>' handle
+#   - users.banned_at IS NULL
+#   - users.is_seed = false (seed/demo accounts)
+#   - approved per the app's own access gate (requireApprovedAccess):
+#     user_profiles.access_status IS NULL (legacy/grandfathered, never gated)
+#     OR = 'approved'. 'pending' and 'rejected' users are EXCLUDED.
+#
+# Responses:
+#   dry run         200 {"dryRun":true,"recipients":N,"sample":["handle",...]}
+#   test send       200 {"ok":true,"recipients":1,"pushed":0|1,"test":true}
+#   real send       200 {"ok":true,"recipients":N,"pushed":M}
+#   repeat real     409 {"error":"broadcast already sent","broadcastId":"..."}
+#   unknown testUserId 404 {"error":"user not found"}
+#   bad body        400 {"error":"..."}   wrong/missing key 401, key unset 503
+
+### 1. Find your own userId
+curl -H "x-admin-key: {{ADMIN_API_KEY}}" "https://tribelife.app/api/admin/users/lookup?handle=YOUR_HANDLE"
+
+
+### 2. Dry run of the real audience (dryRun omitted = preview, writes nothing)
+# Expect {dryRun:true, recipients:N, sample:[up to 5 handles]}
+curl -X POST "https://tribelife.app/api/admin/notifications/broadcast" \
+    -H "x-admin-key: {{ADMIN_API_KEY}}" -H "Content-Type: application/json" \
+    -d '{"title": "New in TribeLife", "body": "Short message text here.", "push": true, "broadcastId": "2026-11-23-feature-name"}'
+
+
+### 3. Test send to ONE user (your own userId), real bell row + real push
+# Repeatable as many times as you like with the SAME broadcastId: test rows carry
+# data.test=true and never trigger the 409. 404 = that userId does not exist.
+# Each run adds one row to that user's bell System tab. push:true sends a real
+# push to that device. Response includes "test": true.
+curl -X POST "https://tribelife.app/api/admin/notifications/broadcast" \
+    -H "x-admin-key: {{ADMIN_API_KEY}}" -H "Content-Type: application/json" \
+    -d '{"title": "New in TribeLife", "body": "Short message text here.", "push": true, "dryRun": false, "testUserId": 1, "broadcastId": "2026-11-23-feature-name"}'
+
+
+### 4. REAL send to the whole audience (no testUserId)
+# Expect {ok:true, recipients:N, pushed:M}. Check the dry-run count from step 2 first.
+# - `pushed` = recipients QUEUED for push, not confirmed deliveries.
+# - Pushes finish in the background; watch logs for module=admin-broadcast
+#   event=admin_broadcast_push_complete (queued/sent/failed).
+# - Users inside a Shabbat/Yom Tov window are held and counted in their
+#   post-Havdalah summary instead of being pushed.
+# - A pod restart mid-fan-out stops the remaining pushes; the bell rows persist,
+#   and a re-send with the same broadcastId is refused by design.
+curl -X POST "https://tribelife.app/api/admin/notifications/broadcast" \
+    -H "x-admin-key: {{ADMIN_API_KEY}}" -H "Content-Type: application/json" \
+    -d '{"title": "New in TribeLife", "body": "Short message text here.", "push": true, "dryRun": false, "broadcastId": "2026-11-23-feature-name"}'
+
+
+### 5. Same real send again: expected 409
+# Expect 409 {"error":"broadcast already sent","broadcastId":"2026-11-23-feature-name"}
+curl -X POST "https://tribelife.app/api/admin/notifications/broadcast" \
+    -H "x-admin-key: {{ADMIN_API_KEY}}" -H "Content-Type: application/json" \
+    -d '{"title": "New in TribeLife", "body": "Short message text here.", "push": true, "dryRun": false, "broadcastId": "2026-11-23-feature-name"}'
+
+
+### 6. Verify (READ-ONLY SQL, for a human to run; the agent never runs this)
+# Expected: one non-test ('false') row per recipient, and N 'true' rows (test sends).
+#
+#   BEGIN READ ONLY;
+#   SELECT coalesce(data->>'test','false') AS test, count(*)
+#   FROM notifications
+#   WHERE type = 'system' AND data->>'broadcastId' = 'YOUR_BROADCAST_ID'
+#   GROUP BY 1;
+#   COMMIT;
