@@ -15,6 +15,7 @@ import {
 } from '../config/timezoneZones';
 import { getIO } from '../lib/socketRegistry';
 import adminMarketplaceRouter from './adminMarketplace';
+import { runAdminBroadcast } from '../services/adminBroadcast';
 
 const log = logger.child({ module: 'admin' });
 const router = Router();
@@ -640,6 +641,58 @@ router.post('/access-requests/:id/approve', async (req: Request, res: Response):
 // owns applicant email via its own SendGrid access.
 router.post('/access-requests/:id/reject', async (req: Request, res: Response): Promise<void> => {
   await decideAccessRequest(req, res, 'rejected');
+});
+
+// ── Broadcast a System notification ─────────────────────────────────────────
+// POST /api/admin/notifications/broadcast
+//   { title (1-80), body (1-300), push? (default false), dryRun? (default TRUE),
+//     testUserId?, broadcastId (1-64, required) }
+// Puts a System bell row (and optionally a push) in front of every approved,
+// registered, non-banned, non-seed user. SAFETY: dryRun defaults to true — a
+// request that forgets it is a preview (count + sample), never a send. A real
+// send needs an explicit "dryRun": false. testUserId targets ONE user (any
+// existing user), is repeatable with the same broadcastId, and never counts
+// toward the 409 idempotency check. Runbook: admin_broadcast.rest.
+const broadcastSchema = z.object({
+  title: z.string().trim().min(1).max(80),
+  body: z.string().trim().min(1).max(300),
+  push: z.boolean().default(false),
+  dryRun: z.boolean().default(true),
+  testUserId: z.number().int().positive().optional(),
+  broadcastId: z.string().trim().min(1).max(64),
+});
+
+router.post('/notifications/broadcast', async (req: Request, res: Response): Promise<void> => {
+  const parse = broadcastSchema.safeParse(req.body ?? {});
+  if (!parse.success) {
+    res.status(400).json({ error: parse.error.errors[0].message });
+    return;
+  }
+
+  try {
+    const result = await runAdminBroadcast(parse.data);
+    if (result.kind === 'not_found') {
+      res.status(404).json({ error: 'user not found' });
+      return;
+    }
+    if (result.kind === 'conflict') {
+      res.status(409).json({ error: 'broadcast already sent', broadcastId: parse.data.broadcastId });
+      return;
+    }
+    if (result.kind === 'dry_run') {
+      res.json({ dryRun: true, recipients: result.recipients, sample: result.sample });
+      return;
+    }
+    res.json({
+      ok: true,
+      recipients: result.recipients,
+      pushed: result.pushed,
+      ...(result.test ? { test: true } : {}),
+    });
+  } catch (err) {
+    log.error({ err, broadcastId: parse.data.broadcastId }, 'broadcast failed');
+    res.status(500).json({ error: 'broadcast failed' });
+  }
 });
 
 export default router;
