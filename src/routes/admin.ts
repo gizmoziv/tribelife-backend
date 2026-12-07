@@ -9,6 +9,7 @@ import { announceUserBlocked } from '../services/moderationAnnounce';
 import { announceFirstJoin } from '../services/firstJoinAnnounce';
 import { applyReferralCreditOnApproval } from '../services/referralCredit';
 import logger from '../lib/logger';
+import { getClientIp } from '../lib/clientIp';
 import {
   classifyZoneResolution,
   getTimezoneZone,
@@ -29,6 +30,15 @@ const router = Router();
 function requireAdmin(req: Request, res: Response, next: NextFunction): void {
   const expected = process.env.ADMIN_API_KEY;
   if (!expected) {
+    log.warn(
+      {
+        event: 'admin_auth_failed',
+        reason: 'admin_disabled',
+        ip: getClientIp(req),
+        path: req.originalUrl.split('?')[0],
+      },
+      'Admin auth failed',
+    );
     res
       .status(503)
       .json({ error: 'admin endpoints disabled (ADMIN_API_KEY unset)' });
@@ -40,6 +50,15 @@ function requireAdmin(req: Request, res: Response, next: NextFunction): void {
   // Constant-time compare; length guard avoids timingSafeEqual throwing on
   // mismatched buffer lengths (which would itself leak length info).
   if (a.length !== b.length || !timingSafeEqual(a, b)) {
+    log.warn(
+      {
+        event: 'admin_auth_failed',
+        reason: 'bad_key',
+        ip: getClientIp(req),
+        path: req.originalUrl.split('?')[0],
+      },
+      'Admin auth failed',
+    );
     res.status(401).json({ error: 'unauthorized' });
     return;
   }

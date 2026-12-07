@@ -22,7 +22,7 @@ const PrivacyPolicy = () => {
             <h1 className="text-4xl md:text-5xl font-bold mb-4">
               Privacy <span className="gradient-text">Policy</span>
             </h1>
-            <p className="text-muted-foreground mb-12">Last updated: March 1, 2026</p>
+            <p className="text-muted-foreground mb-12">Last updated: December 7, 2026</p>
 
             <div className="space-y-10 text-foreground/90 leading-relaxed">
               <section>
@@ -44,6 +44,7 @@ const PrivacyPolicy = () => {
                   <li><strong className="text-foreground">Beacon Data:</strong> Content you create including beacon descriptions, preferences, and matching criteria</li>
                   <li><strong className="text-foreground">Usage Data:</strong> Information about how you interact with the Service, including features used and time spent</li>
                   <li><strong className="text-foreground">Device Information:</strong> Device type, operating system, unique device identifiers, and mobile network information</li>
+                  <li><strong className="text-foreground">IP Address:</strong> Recorded only for security and abuse prevention (for example, blocked or failed requests) and kept in server logs for a limited period</li>
                 </ul>
               </section>
 

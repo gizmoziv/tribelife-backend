@@ -9,9 +9,7 @@ import { createServer } from 'http';
 import cors from 'cors';
 import helmet from 'helmet';
 import { createRateLimiter } from './lib/rateLimit';
-import pinoHttp, { type Options as PinoHttpOptions } from 'pino-http';
-import crypto from 'crypto';
-import type { AuthRequest } from './middleware/auth';
+import { createHttpLogger } from './lib/httpLogger';
 import errorHandler from './middleware/errorHandler';
 
 import authRouter from './routes/auth';
@@ -106,89 +104,10 @@ app.use(cors({
 app.use(express.json({ limit: '100kb' }));
 
 // ── HTTP request logging (HARDEN-03) ─────────────────────────────────────
-// One structured pino line per HTTP request with method, path, status,
-// duration_ms, userId (if authed), ip, userAgent, appVersion, reqId.
-// Reuses the root pino logger via a child to keep output unified (D-21).
-// genReqId honors upstream x-request-id if present; echoes the id in the
-// response header for support-ticket correlation (D-26). The success/error
-// object hooks read AuthUser.id from req.user — AuthUser has field `id`,
-// NOT `userId` (auth.ts:13).
-//
-// Why customSuccessObject / customErrorObject instead of customProps:
-// pino-http v11 invokes `customProps` TWICE per request — once at request
-// start (bound onto req.log as child bindings, when req.user is still
-// undefined) and once at response end (merged into the final log call, when
-// req.user is populated). The resulting JSON line carried duplicate keys
-// (reqId / userId / userAgent each appeared twice, with the first userId
-// always null and the second one the real id) — ~30% wasted bytes per line
-// and a footgun for naive greps like `"userId":null`. The *Object hooks
-// only fire at response time, so the top-level shape HARDEN-03 requires is
-// preserved without duplication. (The `reqId` field is still emitted by
-// pino-http itself via `genReqId` — no need to re-emit it from our hook.)
-function buildLogObject(req: AuthRequest, val: object): object {
-  const ua = (req.headers['user-agent'] as string | undefined) ?? null;
-  // iOS app UA shape: "TribeLifeApp/<build> CFNetwork/<x> Darwin/<y>".
-  // Android/Expo UA does not include this prefix → appVersion stays null.
-  const appVersion = ua?.match(/TribeLifeApp\/(\S+)/)?.[1] ?? null;
-  return {
-    ...val,
-    reqId: req.id,
-    userId: req.user?.id ?? null,
-    userAgent: ua,
-    appVersion,
-  };
-}
-app.use(pinoHttp({
-  // Cast: pino-http's Options.logger type narrows to the default pino levels
-  // ('info' | 'error' | 'warn' | ...), but our root logger is typed as
-  // Logger<string>. The runtime behavior is identical (same pino instance,
-  // same level set) — the cast only satisfies the TS type-checker.
-  // Use the narrowing `PinoHttpOptions['logger']` rather than `as never` so
-  // the type-checker still flags future shape mismatches on pino/pino-http
-  // upgrades instead of silently succeeding (WR-05).
-  logger: logger.child({ module: 'http' }) as PinoHttpOptions['logger'],
-  genReqId: (req, res) => {
-    const id = (req.headers['x-request-id'] as string) ?? crypto.randomUUID();
-    res.setHeader('x-request-id', id);
-    return id;
-  },
-  customSuccessObject: (req, _res, val) => buildLogObject(req as AuthRequest, val),
-  customErrorObject: (req, _res, _err, val) => buildLogObject(req as AuthRequest, val),
-  // HARDEN-03 literal field-name spec: rename pino-http's default response-time
-  // key `responseTime` → `duration_ms`. This is REQUIRED (not optional / not
-  // contingent on runtime inspection) — the HARDEN-03 spec fixes the field
-  // name, and Task 3 strictly asserts `"duration_ms"` presence + `"responseTime"`
-  // absence. Note: customAttributeKeys only renames TOP-LEVEL attribute names
-  // on the log record (e.g. `responseTime` → `duration_ms`); it does NOT rename
-  // the inner fields produced by `serializers.req` / `serializers.res` below.
-  // The serializers emit the nested shape `{ req: { method, path, ip },
-  // res: { status }, duration_ms }` — assertions that target top-level `path`,
-  // `status`, `ip` would fail. Assertions against `req.path` / `res.status` /
-  // `req.ip` (nested) will pass. Top-level userId / userAgent / appVersion
-  // are added at log time via buildLogObject above.
-  customAttributeKeys: {
-    responseTime: 'duration_ms',
-  },
-  customLogLevel: (_req, res, err) =>
-    err || res.statusCode >= 500 ? 'error'
-    : res.statusCode >= 400 ? 'warn'
-    : 'info',
-  autoLogging: {
-    ignore: (req) =>
-      req.url === '/health' ||
-      /\.(js|css|png|svg|ico|woff2?|jpg|jpeg|gif|webp)$/i.test(req.url ?? ''),
-  },
-  serializers: {
-    req: (req) => ({
-      method: req.method,
-      path: req.url,
-      ip: req.remoteAddress,
-    }),
-    res: (res) => ({
-      status: res.statusCode,
-    }),
-  },
-}));
+// One structured pino line per request (see src/lib/httpLogger.ts for the shape
+// and the privacy rule: the client IP is logged only for suspicious anonymous
+// traffic). Mounted before the /api limiter so 429s are logged too.
+app.use(createHttpLogger(logger.child({ module: 'http' })));
 
 // Global /api limiter: 120 req / 60 s keyed on the verified user id, else the
 // real client IP. The client IP comes from src/lib/clientIp.ts (do-connecting-ip,
