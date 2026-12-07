@@ -1,7 +1,7 @@
 import { Router, Response } from 'express';
 import { eq, and, inArray, desc, lt, sql, notInArray, isNull, ne, gt, or } from 'drizzle-orm';
 import { z } from 'zod';
-import rateLimit from 'express-rate-limit';
+import { createRateLimiter } from '../lib/rateLimit';
 import { db } from '../db';
 import {
   conversations,
@@ -81,16 +81,15 @@ function decodeCursor(s: string): { createdAt: string; id: number } | null {
 }
 
 // ── Per-route rate limiter for /search (D-08: 30 req/min per user) ────────────
-// Keyed on req.user.id so shared-IP users (e.g. behind NAT) are not affected
-// by each other. requireAuth is at router level (line below) so req.user is
-// populated before keyGenerator runs.
-const searchLimiter = rateLimit({
+// Keyed on the user id by createRateLimiter (src/lib/rateLimit.ts) so shared-IP
+// users (e.g. behind NAT) are not affected by each other. requireAuth is at
+// router level (line below) so req.user is populated before the key is
+// resolved. Counts are shared across instances through Redis.
+const searchLimiter = createRateLimiter({
+  name: 'chat-search',
   windowMs: 60_000,
-  max: 30,
-  standardHeaders: 'draft-7',
-  legacyHeaders: false,
-  keyGenerator: (req) => String((req as AuthRequest).user?.id ?? req.ip),
-  handler: (_req, res) => res.status(429).json({ error: 'too many search requests' }),
+  limit: 30,
+  message: 'too many search requests',
 });
 
 // ── Search query param schema (D-03) ─────────────────────────────────────────

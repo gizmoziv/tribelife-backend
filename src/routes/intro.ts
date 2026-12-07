@@ -12,7 +12,7 @@
 // respond → notify. Nothing is emitted or notified inside the transaction.
 
 import { Router, Response } from 'express';
-import rateLimit from 'express-rate-limit';
+import { createRateLimiter } from '../lib/rateLimit';
 import { and, eq } from 'drizzle-orm';
 import { db } from '../db';
 import { userProfiles, userIntros } from '../db/schema';
@@ -38,14 +38,12 @@ const router = Router();
 router.use(requireAuth);
 router.use(requireApprovedAccess);
 
-// 5 attempts/min per user, keyed on the user id.
-const introLimiter = rateLimit({
+// 5 attempts/min per user (createRateLimiter keys on the user id; shared via Redis).
+const introLimiter = createRateLimiter({
+  name: 'intro',
   windowMs: 60_000,
-  max: 5,
-  standardHeaders: 'draft-7',
-  legacyHeaders: false,
-  keyGenerator: (req) => String((req as AuthRequest).user?.id ?? req.ip),
-  handler: (_req, res) => res.status(429).json({ error: 'Too many attempts. Please wait a moment.' }),
+  limit: 5,
+  message: 'Too many attempts. Please wait a moment.',
 });
 
 // Drizzle wraps pg errors; the pg code/constraint sit on err.cause.

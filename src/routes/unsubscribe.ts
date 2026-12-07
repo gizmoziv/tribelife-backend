@@ -15,7 +15,7 @@
 // The token itself is the sole authorization credential (contract section 3).
 import { Router, Request, Response } from 'express';
 import express from 'express';
-import rateLimit from 'express-rate-limit';
+import { createRateLimiter } from '../lib/rateLimit';
 import { eq } from 'drizzle-orm';
 import { decryptToken, loadUnsubscribeKey } from '../lib/unsubscribeToken';
 import { db } from '../db';
@@ -28,8 +28,15 @@ const router = Router();
 const GENERIC_RESPONSE = { ok: true } as const;
 
 // Per-IP, layered on top of the existing global `/api` limiter (120/min,
-// server.ts). Satisfies contract section 5b's "rate limited (per IP)".
-const unsubscribeLimiter = rateLimit({ windowMs: 60_000, max: 20 });
+// server.ts). Satisfies contract section 5b's "rate limited (per IP)". The route
+// is anonymous (mail-provider one-click POST, no Bearer), so createRateLimiter
+// keys on the real client IP (do-connecting-ip), shared across instances.
+const unsubscribeLimiter = createRateLimiter({
+  name: 'unsubscribe',
+  windowMs: 60_000,
+  limit: 20,
+  message: 'Too many requests, please try again later.',
+});
 
 router.post(
   '/',

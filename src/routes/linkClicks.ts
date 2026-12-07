@@ -16,7 +16,7 @@
 
 import { Router, Response } from 'express';
 import { z } from 'zod';
-import rateLimit from 'express-rate-limit';
+import { createRateLimiter } from '../lib/rateLimit';
 import { and, eq, gt, inArray, isNull, sql } from 'drizzle-orm';
 import { db } from '../db';
 import {
@@ -43,14 +43,12 @@ const log = logger.child({ module: 'link-clicks' });
 
 const router = Router();
 
-// 60 taps/min per user, keyed on the user id (same shape as chat's searchLimiter).
-const linkClickLimiter = rateLimit({
+// 60 taps/min per user (createRateLimiter keys on the user id, like chat's searchLimiter).
+const linkClickLimiter = createRateLimiter({
+  name: 'link-clicks',
   windowMs: 60_000,
-  max: 60,
-  standardHeaders: 'draft-7',
-  legacyHeaders: false,
-  keyGenerator: (req) => String((req as AuthRequest).user?.id ?? req.ip),
-  handler: (_req, res) => res.status(429).json({ error: 'too many link clicks' }),
+  limit: 60,
+  message: 'too many link clicks',
 });
 
 const linkClickSchema = z.object({

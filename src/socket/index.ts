@@ -104,6 +104,15 @@ export async function createSocketServer(
 
     const pub = createClient({
       url: redisUrl,
+      // App-level PING every 60 s. Prod logs showed the idle adapter connection
+      // being closed roughly every 5 minutes (183 'Redis sub reconnecting' lines
+      // in 18.5 h). TCP keepAlive alone did not prevent it: only an actual PING
+      // command resets the managed-Redis/proxy idle timer, the same fix
+      // redisCache.ts already uses. @redis/client 1.6.1's duplicate() spreads the
+      // parent options, so the sub client inherits this setting. PING is legal in
+      // subscriber mode: the client's commands-queue resolves the ['pong','']
+      // reply it gets there.
+      pingInterval: 60_000,
       socket: {
         keepAlive: 30_000,
         reconnectStrategy: (retries: number) => {
