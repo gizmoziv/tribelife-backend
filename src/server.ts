@@ -8,7 +8,7 @@ const log = logger.child({ module: 'server' });
 import { createServer } from 'http';
 import cors from 'cors';
 import helmet from 'helmet';
-import rateLimit from 'express-rate-limit';
+import { createRateLimiter } from './lib/rateLimit';
 import pinoHttp, { type Options as PinoHttpOptions } from 'pino-http';
 import crypto from 'crypto';
 import type { AuthRequest } from './middleware/auth';
@@ -190,8 +190,18 @@ app.use(pinoHttp({
   },
 }));
 
-const limiter = rateLimit({ windowMs: 60_000, max: 120 });
-app.use('/api', limiter);
+// Global /api limiter: 120 req / 60 s keyed on the verified user id, else the
+// real client IP. The client IP comes from src/lib/clientIp.ts (do-connecting-ip,
+// per DigitalOcean docs), NOT from req.ip — on App Platform req.ip is DO's
+// ingress address. Counts live in Redis when configured (shared across
+// instances) and fail open. 'trust proxy' above is kept only for
+// req.protocol / req.hostname (e.g. the www redirect).
+app.use('/api', createRateLimiter({
+  name: 'global',
+  windowMs: 60_000,
+  limit: 120,
+  message: 'Too many requests, please try again later.',
+}));
 
 // ── REST Routes ────────────────────────────────────────────────────────────
 app.use('/api/version', versionRouter);
