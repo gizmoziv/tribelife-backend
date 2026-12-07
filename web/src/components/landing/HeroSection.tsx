@@ -60,8 +60,8 @@ const HeroSection = () => {
           className="text-lg md:text-xl text-muted-foreground max-w-2xl mx-auto mb-10 leading-relaxed"
         >
           A vetted network for Jewish professionals, founders, creators,
-          students and leaders. You join by referral from a member, or via
-          review from a team member. Inside: local and global chats, and
+          students, leaders and allies. You join by referral from a member, or
+          via review from a team member. Inside: local and global chats, and
           networking beacons that hunt for what you need. This is our tribe,
           amplified.
         </motion.p>
